@@ -319,6 +319,50 @@ func TestLoadReusableMetadataInvalidTorrentPieceLength(t *testing.T) {
 	}
 }
 
+func TestLoadReusableMetadataMalformedCompanion(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "metadata-companion-*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	base := filepath.Join(tmpDir, "package")
+	if err := os.WriteFile(base+".meta4", []byte("<broken"), 0o644); err != nil {
+		t.Fatalf("failed to write malformed metalink: %v", err)
+	}
+
+	tor := Torrent{
+		Info: TorrentInfo{
+			Name:        "package",
+			PieceLength: 16384,
+			Pieces:      string(make([]byte, 20)),
+			Length:      1,
+		},
+	}
+	f, err := os.Create(base + ".torrent")
+	if err != nil {
+		t.Fatalf("failed to create torrent file: %v", err)
+	}
+	if err := bencode.Marshal(f, tor); err != nil {
+		f.Close()
+		t.Fatalf("failed to marshal torrent: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("failed to close torrent file: %v", err)
+	}
+
+	imp, err := loadReusableMetadata(base)
+	if err != nil {
+		t.Fatalf("loadReusableMetadata failed: %v", err)
+	}
+	if imp.MetaFound {
+		t.Fatal("malformed metalink must not be marked as found")
+	}
+	if !imp.TorFound {
+		t.Fatal("valid torrent companion should remain usable")
+	}
+}
+
 func TestFilesFromReusableMetadata(t *testing.T) {
 	files, isDir, err := filesFromReusableMetadata("/tmp/new-name", nil, nil, &Torrent{
 		Info: TorrentInfo{

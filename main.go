@@ -462,9 +462,11 @@ func loadReusableMetadata(path string) (*ReusableMetadata, error) {
 	importedByRel := make(map[string]FileHashResult)
 	metaPath := base + ".meta4"
 	if metaData, err := os.ReadFile(metaPath); err == nil {
-		metaFound = true
 		var meta Metalink
-		if err := xml.Unmarshal(metaData, &meta); err == nil {
+		if err := xml.Unmarshal(metaData, &meta); err != nil {
+			log.Printf("Warning: ignoring %s: invalid Metalink XML: %v", metaPath, err)
+		} else {
+			metaFound = true
 			relPaths := make([]string, 0, len(meta.Files))
 			for _, f := range meta.Files {
 				metaFiles = append(metaFiles, FileInfo{RelPath: f.Name, Size: f.Size})
@@ -561,6 +563,8 @@ func loadReusableMetadata(path string) (*ReusableMetadata, error) {
 					addResult(t.Info.Length, r)
 				}
 			}
+		} else {
+			log.Printf("Warning: ignoring %s: invalid torrent metadata: %v", torPath, err)
 		}
 	}
 
