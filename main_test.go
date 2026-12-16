@@ -1797,3 +1797,135 @@ func TestStdinTarErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestModifyMissingPathKeepsReusableFiles(t *testing.T) {
+	parent := t.TempDir()
+	pkgDir := filepath.Join(parent, "pkg")
+	writeTree(t, pkgDir, map[string][]byte{
+		"keep.bin": bytes.Repeat([]byte("keep"), 100),
+		"drop.bin": bytes.Repeat([]byte("drop"), 100),
+	})
+	if out, err := runMain(t, nil, pkgDir); err != nil {
+		t.Fatalf("generate old metadata: %v\n%s", err, out)
+	}
+
+	metaPath := filepath.Join(parent, "pkg.meta4")
+	metaBytes, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta Metalink
+	if err := xml.Unmarshal(metaBytes, &meta); err != nil {
+		t.Fatal(err)
+	}
+	for i := range meta.Files {
+		if strings.HasSuffix(meta.Files[i].Name, "drop.bin") {
+			meta.Files[i].Hash = MetaHash{}
+			meta.Files[i].Pieces = MetaPieces{}
+		}
+	}
+	stripped, err := xml.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metaPath, append([]byte(xml.Header), stripped...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outDir := t.TempDir()
+	missingPath := filepath.Join(parent, "missing")
+	out, err := runMain(t, nil, "--modify", metaPath, "-o", outDir, missingPath)
+	if err != nil {
+		t.Fatalf("modify missing path: %v\n%s", err, out)
+	}
+
+	result, err := os.ReadFile(filepath.Join(outDir, "missing.meta4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got Metalink
+	if err := xml.Unmarshal(result, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Files) != 1 || !strings.HasSuffix(got.Files[0].Name, "keep.bin") {
+		t.Fatalf("got files %+v; want only keep.bin", got.Files)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "missing.torrent")); !os.IsNotExist(err) {
+		t.Fatalf("torrent should be omitted after dropping an unusable file")
+	}
+}
+
+func TestModifyRehashesTorrentWhenFileReadDespiteReusableLayout(t *testing.T) {
+	// Imported metadata has a reusable torrent layout (same piece size, same
+	// ordered sizes) and a matching file record, but the Metalink record has no
+	// SHA-256 piece hashes. The file must be read to produce Metalink pieces, so
+	// torrent pieces cannot be reused from the imported blob: doing so would leave
+	// the torrent describing old content while the Metalink describes new content.
+	oldData := bytes.Repeat([]byte("old-content-"), 200)[:1500]
+	newData := bytes.Repeat([]byte("new-content-"), 200)[:1500]
+	if bytes.Equal(oldData, newData) || len(oldData) != len(newData) {
+		t.Fatal("test data must differ but have the same size")
+	}
+
+	parent := t.TempDir()
+	pkgDir := filepath.Join(parent, "pkg")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "a.bin"), oldData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runMain(t, nil, pkgDir); err != nil {
+		t.Fatalf("generate old metadata: %v\n%s", err, out)
+	}
+
+	// Strip per-file piece hashes from the imported Metalink but keep the file
+	// hash and the torrent. This forces a re-read for Metalink piece output.
+	metaPath := filepath.Join(parent, "pkg.meta4")
+	metaBytes, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta Metalink
+	if err := xml.Unmarshal(metaBytes, &meta); err != nil {
+		t.Fatal(err)
+	}
+	for i := range meta.Files {
+		meta.Files[i].Pieces.Hashes = nil
+		meta.Files[i].Pieces.Length = 0
+	}
+	stripped, err := xml.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metaPath, append([]byte(xml.Header), stripped...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace content with different bytes of the same size.
+	if err := os.WriteFile(filepath.Join(pkgDir, "a.bin"), newData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	modOut := t.TempDir()
+	out, err := runMain(t, nil, "--modify", metaPath, "-o", modOut, pkgDir)
+	if err != nil {
+		t.Fatalf("modify: %v\n%s", err, out)
+	}
+	if strings.Contains(string(out), "Reusing torrent pieces") {
+		t.Fatalf("must not reuse imported torrent pieces when file content was re-read:\n%s", out)
+	}
+
+	freshOut := t.TempDir()
+	if out, err := runMain(t, nil, "-o", freshOut, pkgDir); err != nil {
+		t.Fatalf("fresh: %v\n%s", err, out)
+	}
+	modMeta, modTor := readGenerated(t, modOut, "pkg")
+	freshMeta, freshTor := readGenerated(t, freshOut, "pkg")
+	if !bytes.Equal(modMeta, freshMeta) {
+		t.Errorf("modified metalink differs from fresh metalink")
+	}
+	if !bytes.Equal(modTor, freshTor) {
+		t.Errorf("modified torrent differs from fresh torrent; torrent reused stale imported pieces")
+	}
+}

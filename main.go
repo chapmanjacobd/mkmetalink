@@ -991,6 +991,21 @@ func main() {
 
 	canReuseTorrent := canReuseTorrentPieces(files, importedTorrent, torrentPieceSize)
 	reusePlan := planReuse(files, imported, pathExists)
+	if canReuseTorrent && pathExists {
+		needSHA256 := CLI.Modify == "" || metaFound
+		needSHA1 := CLI.Modify == "" || torFound
+		for _, fi := range files {
+			reused, ok := reusePlan[fi.RelPath]
+			if !ok || !canSkipReuse(fi, reused, needSHA256, needSHA1, canReuseTorrent) {
+				// Torrent pieces cover the whole stream. Reusing the imported
+				// blob is only safe when every file is skipped (no bytes read),
+				// otherwise the per-file hashes would come from fresh reads
+				// while the torrent would still describe the old content.
+				canReuseTorrent = false
+				break
+			}
+		}
+	}
 
 	// Single-pass hashing: both torrent (SHA-1) and per-file (SHA-256)
 	mh := NewMultiHasher(metaPieceSize, torrentPieceSize)
