@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/xml"
+	"math/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -741,5 +744,109 @@ func TestImportedHashCount(t *testing.T) {
 	}
 	if got := importedHashCount(merged); got != 1 {
 		t.Errorf("importedHashCount (merged metalink+torrent) = %d; want 1", got)
+	}
+}
+
+func TestCheckStdinArgs(t *testing.T) {
+	tests := []struct {
+		name    string
+		stdin   bool
+		size    int64
+		modify  string
+		wantErr bool
+	}{
+		{"no stdin", false, 0, "", false},
+		{"no stdin with modify", false, 0, "x.meta4", false},
+		{"size without stdin", false, 10, "", true},
+		{"stdin with size", true, 10, "", false},
+		{"stdin without size", true, 0, "", true},
+		{"stdin with negative size", true, -1, "", true},
+		{"stdin with modify", true, 10, "x.meta4", true},
+	}
+	for _, tt := range tests {
+		err := checkStdinArgs(tt.stdin, tt.size, tt.modify)
+		if (err != nil) != tt.wantErr {
+			t.Errorf("%s: got error %v, want error %v", tt.name, err, tt.wantErr)
+		}
+	}
+}
+
+// TestRunMainHelper is not a test: the tests below start the test binary again
+// with MKMETALINK_MAIN_ARGS set, and this function then runs main() with those
+// arguments (separated by newlines) in that new process.
+func TestRunMainHelper(t *testing.T) {
+	args := os.Getenv("MKMETALINK_MAIN_ARGS")
+	if args == "" {
+		t.Skip("helper process only")
+	}
+	os.Args = append([]string{"mkmetalink"}, strings.Split(args, "\n")...)
+	main()
+	os.Exit(0)
+}
+
+// runMain runs main() in a new process, with stdin as its standard input.
+func runMain(t *testing.T, stdin []byte, args ...string) ([]byte, error) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRunMainHelper$")
+	cmd.Env = append(os.Environ(), "MKMETALINK_MAIN_ARGS="+strings.Join(args, "\n"))
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	return cmd.CombinedOutput()
+}
+
+// The output of --stdin must be the same, byte for byte, as the output for the
+// same file on disk.
+func TestStdinMatchesFile(t *testing.T) {
+	data := make([]byte, 3*1024*1024+12345) // more than one piece, last piece partial
+	rand.New(rand.NewSource(1)).Read(data)
+	name := "data.bin"
+	mirrors := []string{
+		"-m", "https://a.example.org/maps/2/" + name,
+		"-m", "https://b.example.org/iiab/maps/2/" + name,
+	}
+
+	fileDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fileDir, name), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runMain(t, nil, append(mirrors, filepath.Join(fileDir, name))...); err != nil {
+		t.Fatalf("file mode: %v\n%s", err, out)
+	}
+
+	stdinDir := t.TempDir()
+	args := append(mirrors, "--stdin", "--size", strconv.Itoa(len(data)), "-o", stdinDir, name)
+	if out, err := runMain(t, data, args...); err != nil {
+		t.Fatalf("stdin mode: %v\n%s", err, out)
+	}
+
+	for _, ext := range []string{".meta4", ".torrent"} {
+		want, err := os.ReadFile(filepath.Join(fileDir, name+ext))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(filepath.Join(stdinDir, name+ext))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("%s from --stdin differs from the file mode output", ext)
+		}
+	}
+}
+
+// A wrong --size must stop the program with no output files.
+func TestStdinWrongSize(t *testing.T) {
+	data := []byte("The quick brown fox jumps over the lazy dog.")
+	for _, size := range []int{len(data) - 1, len(data) + 1} {
+		dir := t.TempDir()
+		out, err := runMain(t, data, "--stdin", "--size", strconv.Itoa(size), "-o", dir, "x.bin")
+		if err == nil {
+			t.Errorf("size %d: want an error, got none\n%s", size, out)
+		}
+		entries, _ := os.ReadDir(dir)
+		if len(entries) != 0 {
+			t.Errorf("size %d: want no output files, got %d", size, len(entries))
+		}
 	}
 }

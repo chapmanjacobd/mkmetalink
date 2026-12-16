@@ -165,6 +165,8 @@ var CLI struct {
 	Modify     string   `help:"Reuse hashes from an existing Metalink or torrent. Files match by file size" type:"path" placeholder:"PATH" optional:""`
 	IgnoreSize bool     `help:"With --modify, reuse hashes even when the file size no longer matches the metadata" name:"ignore-size" optional:""`
 	Mirrors    []string `name:"mirrors" short:"m" help:"HTTPS mirrors (if directory: base URLs)"`
+	Stdin      bool     `help:"Read the content of one file from standard input. PATH is then the file name (it does not need to exist), and --size is necessary" optional:""`
+	Size       int64    `help:"With --stdin: the exact size of the input in bytes. It sets the piece size before the read starts" optional:""`
 
 	Path string `arg:"" name:"path" help:"File or directory to package"`
 }
@@ -722,11 +724,20 @@ func main() {
 	ctx := kong.Parse(&CLI)
 	_ = ctx
 
-	info, err := os.Stat(CLI.Path)
-	if err != nil && (CLI.Modify == "" || !os.IsNotExist(err)) {
-		log.Fatalf("stat %s: %v", CLI.Path, err)
+	if err := checkStdinArgs(CLI.Stdin, CLI.Size, CLI.Modify); err != nil {
+		log.Fatal(err)
 	}
-	pathExists := err == nil
+
+	// With --stdin, PATH is only the file name: it is not read and need not exist.
+	var info os.FileInfo
+	var err error
+	if !CLI.Stdin {
+		info, err = os.Stat(CLI.Path)
+		if err != nil && (CLI.Modify == "" || !os.IsNotExist(err)) {
+			log.Fatalf("stat %s: %v", CLI.Path, err)
+		}
+	}
+	pathExists := CLI.Stdin || err == nil
 	if !pathExists {
 		log.Printf("Warning: path %s does not exist; using reusable metadata to generate output without reading it", CLI.Path)
 	}
@@ -773,7 +784,10 @@ func main() {
 		torFound = imported.TorFound
 	}
 
-	if !pathExists {
+	if CLI.Stdin {
+		files = []FileInfo{{RelPath: filepath.Base(CLI.Path), Size: CLI.Size}}
+		total = CLI.Size
+	} else if !pathExists {
 		files, isDir, err = filesFromReusableMetadata(CLI.Path, importedHashes, importedFiles, importedTorrent)
 		if err != nil {
 			log.Fatalf("cannot use missing path %s: %v", CLI.Path, err)
@@ -883,9 +897,15 @@ func main() {
 			continue
 		}
 
-		f, err := os.Open(full)
-		if err != nil {
-			log.Fatalf("open %s: %v", full, err)
+		var f io.ReadCloser
+		if CLI.Stdin {
+			f = io.NopCloser(os.Stdin)
+			full = "standard input"
+		} else {
+			f, err = os.Open(full)
+			if err != nil {
+				log.Fatalf("open %s: %v", full, err)
+			}
 		}
 
 		var fileBytes int64
@@ -908,6 +928,11 @@ func main() {
 			}
 		}
 		f.Close()
+
+		// The piece size came from --size: other input sizes give wrong output.
+		if CLI.Stdin && fileBytes != fi.Size {
+			log.Fatalf("read %d bytes from standard input, but --size is %d; no output written", fileBytes, fi.Size)
+		}
 
 		mh.EndFile()
 
@@ -1140,6 +1165,26 @@ func main() {
 	if len(generated) > 0 {
 		fmt.Printf("\nGenerated:\n%s\n", strings.Join(generated, "\n"))
 	}
+}
+
+// checkStdinArgs refuses flag sets that --stdin cannot use. --stdin needs a
+// positive --size, because the piece size depends on the total size and must be
+// known before the first byte is hashed. --modify reuses hashes of files on disk
+// and is not available with --stdin.
+func checkStdinArgs(stdin bool, size int64, modify string) error {
+	if !stdin {
+		if size != 0 {
+			return fmt.Errorf("--size is only for --stdin")
+		}
+		return nil
+	}
+	if size <= 0 {
+		return fmt.Errorf("--stdin needs --size with the exact input size in bytes (more than 0)")
+	}
+	if modify != "" {
+		return fmt.Errorf("--stdin and --modify cannot be used together")
+	}
+	return nil
 }
 
 func writeTorrentFile(path string, t Torrent) error {
