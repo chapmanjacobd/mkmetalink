@@ -22,10 +22,13 @@ func TestCalculatePieceSize(t *testing.T) {
 	}{
 		{0, P_MIN},
 		{1024, P_MIN},
-		{100 * 1024 * 1024, 256 * 1024}, // 100MiB -> 256KiB
+		{100 * 1024 * 1024, 256 * 1024},               // 100MiB -> 256KiB
+		{P_CAP * N_THRESHOLD, P_CAP},                  // exactly 7500 pieces at the cap
+		{P_CAP*N_THRESHOLD + 1, 2 * P_CAP},            // one byte over steps up to 8MiB
 		{10 * 1024 * 1024 * 1024, 4 * 1024 * 1024},    // 10GiB -> 4MiB (it used to be P_CAP, but N_THRESHOLD might push it higher)
 		{100 * 1024 * 1024 * 1024, 16 * 1024 * 1024},  // 100GiB / 7500 pieces ~= 13.3MiB -> stepped to 16MiB
 		{1024 * 1024 * 1024 * 1024, 64 * 1024 * 1024}, // 1TiB / 7500 pieces ~= 133MiB -> capped at 64MiB
+		{1024 * 1024 * 1024 * 1024 * 1024, P_MAX},     // 1PiB -> capped at P_MAX
 	}
 
 	for _, tt := range tests {

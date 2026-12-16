@@ -47,8 +47,8 @@ func calculatePieceSize(total int64) int64 {
 	if currentPieces > N_THRESHOLD {
 		target := float64(total) / N_THRESHOLD
 		stepped := int64(math.Pow(2, math.Ceil(math.Log2(target))))
-		if stepped < P_CAP {
-			stepped = P_CAP
+		if stepped < P_MIN {
+			stepped = P_MIN
 		}
 		if stepped > P_MAX {
 			stepped = P_MAX
