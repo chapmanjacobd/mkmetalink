@@ -40,21 +40,12 @@ func calculatePieceSize(total int64) int64 {
 
 	logExp := math.Floor(math.Log2(float64(total)) - 10)
 	baseLog := int64(math.Max(float64(P_MIN), math.Pow(2, logExp)))
-	current := baseLog
-	if current > P_CAP {
-		current = P_CAP
-	}
+	current := min(baseLog, P_CAP)
 
 	currentPieces := float64(total) / float64(current)
 	if currentPieces > N_THRESHOLD {
 		target := float64(total) / N_THRESHOLD
-		stepped := int64(math.Pow(2, math.Ceil(math.Log2(target))))
-		if stepped < P_MIN {
-			stepped = P_MIN
-		}
-		if stepped > P_MAX {
-			stepped = P_MAX
-		}
+		stepped := min(max(int64(math.Pow(2, math.Ceil(math.Log2(target)))), P_MIN), P_MAX)
 		current = stepped
 	}
 
@@ -304,10 +295,7 @@ func (mh *MultiHasher) Write(data []byte) error {
 	for offset < len(data) {
 		// Process file-piece SHA-256 (resets at file boundaries)
 		spaceLeftFile := mh.metaPieceSize - mh.filePieceBuffer
-		toWriteFile := int64(len(data) - offset)
-		if toWriteFile > spaceLeftFile {
-			toWriteFile = spaceLeftFile
-		}
+		toWriteFile := min(int64(len(data)-offset), spaceLeftFile)
 
 		chunk := data[offset : offset+int(toWriteFile)]
 		mh.filePieceSHA256.Write(chunk)
@@ -328,10 +316,7 @@ func (mh *MultiHasher) Write(data []byte) error {
 	offset = 0
 	for offset < len(data) {
 		spaceLeftTorrent := mh.torrentPieceSize - mh.torrentPieceCounter
-		toWriteTorrent := int64(len(data) - offset)
-		if toWriteTorrent > spaceLeftTorrent {
-			toWriteTorrent = spaceLeftTorrent
-		}
+		toWriteTorrent := min(int64(len(data)-offset), spaceLeftTorrent)
 
 		chunk := data[offset : offset+int(toWriteTorrent)]
 		mh.torrentPieceSHA1.Write(chunk)
@@ -559,7 +544,7 @@ func loadReusableMetadata(path string) (*ReusableMetadata, error) {
 					}
 				} else if t.Info.Name != "" && t.Info.Length >= 0 {
 					var phs []string
-					for p := 0; p < numPieces; p++ {
+					for p := range numPieces {
 						phs = append(phs, hex.EncodeToString(pieces[p*20:(p+1)*20]))
 					}
 					r := FileHashResult{
