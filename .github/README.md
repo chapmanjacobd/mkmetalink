@@ -80,14 +80,12 @@ If an imported hash cannot be matched to a file carrying at least one expected
 hash, the file is dropped from the output. When the remaining files no longer
 fit the torrent's piece layout, the torrent output is omitted.
 
-### Match with --ignore-size when the file size changes
-
-`--modify` matches imported metadata by file size. If the file size no longer
-matches the metadata, the file is normally rehashed. Use `--ignore-size` to
-reuse the hashes by relative path instead, even when the file size differs.
-
-With `--ignore-size`, the size is not trusted. Reused hashes describe the
-imported content, not the content of the file on disk.
+`--modify` matches imported metadata to files by relative path and size. A
+matched file reuses its imported hashes without reading it. A renamed file can
+also match by size when the size identifies exactly one imported record and one
+file. If a file's size differs from the metadata, the file is rehashed. A
+same-size content replacement cannot be detected without reading the file, so
+run mkmetalink without `--modify` to refresh the hashes.
 
 ## Folders / Relative paths
 
@@ -152,9 +150,8 @@ Flags:
                                Default: input file's parent directory or input
                                directory
       --modify=PATH            Reuse hashes from an existing Metalink or
-                               torrent. Files match by file size
-      --ignore-size            With --modify, reuse hashes when the file size
-                               no longer matches the metadata
+                               torrent. Files match by relative path and
+                               size
   -m, --mirrors=MIRRORS,...    HTTPS mirrors (if directory: base URLs)
       --stdin                  Read one file from standard input. PATH is the
                                file name; use --size or --size-hint

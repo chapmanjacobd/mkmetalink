@@ -172,16 +172,15 @@ type TorrentFileInfo struct {
 }
 
 var CLI struct {
-	Sign       string   `help:"If set, sign the generated Metalink with this GPG --local-user (key id)" optional:"" aliases:"pgp,gpg"`
-	Tracker    string   `help:"Tracker URL for the torrent's announce (default privtracker)" default:"https://privtracker.com/metalink/announce"`
-	OutDir     string   `help:"Optional output directory for generated files. Default: input file's parent directory or input directory" short:"o" optional:""`
-	Modify     string   `help:"Reuse hashes from an existing Metalink or torrent. Files match by file size" type:"path" placeholder:"PATH" optional:""`
-	IgnoreSize bool     `help:"With --modify, reuse hashes even when the file size no longer matches the metadata" name:"ignore-size" optional:""`
-	Mirrors    []string `name:"mirrors" short:"m" help:"HTTPS mirrors (if directory: base URLs)"`
-	Stdin      bool     `help:"Read one file from standard input. PATH is then the file name (it does not need to exist); use --size or --size-hint for the piece size" optional:""`
-	StdinTar   bool     `name:"stdin-tar" help:"Read an uncompressed tar stream from standard input. PATH is then the package name (it does not need to exist); regular files are hashed as a multi-file package" optional:""`
-	Size       int64    `help:"With --stdin or --stdin-tar: exact total size of the file contents in bytes. A mismatch is an error" optional:""`
-	SizeHint   int64    `name:"size-hint" help:"With --stdin or --stdin-tar: estimated total size of the file contents in bytes, used only to choose the piece size before reading" optional:""`
+	Sign     string   `help:"If set, sign the generated Metalink with this GPG --local-user (key id)" optional:"" aliases:"pgp,gpg"`
+	Tracker  string   `help:"Tracker URL for the torrent's announce (default privtracker)" default:"https://privtracker.com/metalink/announce"`
+	OutDir   string   `help:"Optional output directory for generated files. Default: input file's parent directory or input directory" short:"o" optional:""`
+	Modify   string   `help:"Reuse hashes from an existing Metalink or torrent. Files match by relative path and size" type:"path" placeholder:"PATH" optional:""`
+	Mirrors  []string `name:"mirrors" short:"m" help:"HTTPS mirrors (if directory: base URLs)"`
+	Stdin    bool     `help:"Read one file from standard input. PATH is then the file name (it does not need to exist); use --size or --size-hint for the piece size" optional:""`
+	StdinTar bool     `name:"stdin-tar" help:"Read an uncompressed tar stream from standard input. PATH is then the package name (it does not need to exist); regular files are hashed as a multi-file package" optional:""`
+	Size     int64    `help:"With --stdin or --stdin-tar: exact total size of the file contents in bytes. A mismatch is an error" optional:""`
+	SizeHint int64    `name:"size-hint" help:"With --stdin or --stdin-tar: estimated total size of the file contents in bytes, used only to choose the piece size before reading" optional:""`
 
 	Path string `arg:"" name:"path" help:"File or directory to package"`
 }
@@ -201,12 +200,10 @@ type FileHashResult struct {
 }
 
 type ReusableMetadata struct {
-	// Hashes keyed by file size. Two same-size files with different content
-	// collide and are removed from this map; MetaByRel resolves them by path.
-	HashResults map[int64]FileHashResult
-	// Hashes keyed by package-relative path. This resolves same-size files
-	// that collide in HashResults when the file layout is unchanged.
-	MetaByRel map[string]FileHashResult
+	// HashResults holds imported hash records grouped by file size. Same-size
+	// records with different content remain separate candidates; matching is
+	// resolved by relative path or by an unambiguous size pairing.
+	HashResults map[int64][]FileHashResult
 	// Files from the Metalink, in document order.
 	MetaFiles []FileInfo
 	// Piece size used for the Metalink's SHA-256 pieces. 0 when the Metalink
@@ -404,38 +401,30 @@ func loadReusableMetadata(path string) (*ReusableMetadata, error) {
 	base := strings.TrimSuffix(path, ".meta4")
 	base = strings.TrimSuffix(base, ".torrent")
 
-	res := make(map[int64]FileHashResult)
-	collisions := make(map[int64]bool)
+	res := make(map[int64][]FileHashResult)
 
-	// addResult adds one result. When two entries for the same size disagree
-	// in content, the size is marked as a collision and removed.
+	// addResult records an imported file. Same-size records are merged when
+	// they describe the same content (for example a Metalink and torrent entry
+	// for one file) and kept as separate candidates when their hashes disagree.
 	addResult := func(size int64, r FileHashResult) {
-		if collisions[size] {
-			return
-		}
-		if existing, ok := res[size]; ok {
-			// Identical hash or pieces means the entry is a duplicate and is
-			// merged. Different hashes for the same size mean the files have
-			// different content; mark the size as a collision.
-			collision := false
-			if existing.FileSHA256 != "" && r.FileSHA256 != "" && existing.FileSHA256 != r.FileSHA256 {
-				collision = true
+		for i := range res[size] {
+			existing := res[size][i]
+			if cleanReusePath(existing.RelPath) != cleanReusePath(r.RelPath) {
+				continue
 			}
-			// Different pieces of the same type also mark a collision.
+			conflict := false
+			if existing.FileSHA256 != "" && r.FileSHA256 != "" && existing.FileSHA256 != r.FileSHA256 {
+				conflict = true
+			}
 			if len(existing.SHA256PieceHashes) > 0 && len(r.SHA256PieceHashes) > 0 && !equalSlices(existing.SHA256PieceHashes, r.SHA256PieceHashes) {
-				collision = true
+				conflict = true
 			}
 			if len(existing.SHA1PieceHashes) > 0 && len(r.SHA1PieceHashes) > 0 && !equalSlices(existing.SHA1PieceHashes, r.SHA1PieceHashes) {
-				collision = true
+				conflict = true
 			}
-
-			if collision {
-				delete(res, size)
-				collisions[size] = true
-				return
+			if conflict {
+				continue
 			}
-
-			// Merge the missing hash kinds into r.
 			if r.FileSHA256 == "" {
 				r.FileSHA256 = existing.FileSHA256
 			}
@@ -445,14 +434,15 @@ func loadReusableMetadata(path string) (*ReusableMetadata, error) {
 			if len(r.SHA1PieceHashes) == 0 {
 				r.SHA1PieceHashes = existing.SHA1PieceHashes
 			}
+			res[size][i] = r
+			return
 		}
-		res[size] = r
+		res[size] = append(res[size], r)
 	}
 
 	metaFound := false
 	var metaFiles []FileInfo
 	var metaPieceLength int64
-	importedByRel := make(map[string]FileHashResult)
 	metaPath := base + ".meta4"
 	if metaData, err := os.ReadFile(metaPath); err == nil {
 		var meta Metalink
@@ -487,13 +477,6 @@ func loadReusableMetadata(path string) (*ReusableMetadata, error) {
 				if fileSHA256 == "" && len(sha256Pieces) == 0 {
 					continue
 				}
-				r := FileHashResult{
-					RelPath:           f.Name,
-					Size:              f.Size,
-					FileSHA256:        fileSHA256,
-					SHA256PieceHashes: sha256Pieces,
-				}
-				addResult(f.Size, r)
 				key := f.Name
 				if prefix != "" {
 					parts := strings.Split(filepath.ToSlash(f.Name), "/")
@@ -501,9 +484,14 @@ func loadReusableMetadata(path string) (*ReusableMetadata, error) {
 						key = strings.Join(parts[1:], "/")
 					}
 				}
-				// Index by package-relative path as well, so same-size files that
-				// collide in the size-keyed map still match exactly.
-				importedByRel[filepath.FromSlash(key)] = r
+				relPath := filepath.FromSlash(key)
+				r := FileHashResult{
+					RelPath:           relPath,
+					Size:              f.Size,
+					FileSHA256:        fileSHA256,
+					SHA256PieceHashes: sha256Pieces,
+				}
+				addResult(f.Size, r)
 			}
 		}
 	}
@@ -536,7 +524,7 @@ func loadReusableMetadata(path string) (*ReusableMetadata, error) {
 						}
 
 						r := FileHashResult{
-							RelPath:         strings.Join(f.Path, "/"),
+							RelPath:         filepath.FromSlash(strings.Join(f.Path, "/")),
 							Size:            f.Length,
 							SHA1PieceHashes: phs,
 						}
@@ -549,7 +537,7 @@ func loadReusableMetadata(path string) (*ReusableMetadata, error) {
 						phs = append(phs, hex.EncodeToString(pieces[p*20:(p+1)*20]))
 					}
 					r := FileHashResult{
-						RelPath:         t.Info.Name,
+						RelPath:         filepath.FromSlash(t.Info.Name),
 						Size:            t.Info.Length,
 						SHA1PieceHashes: phs,
 					}
@@ -561,13 +549,12 @@ func loadReusableMetadata(path string) (*ReusableMetadata, error) {
 		}
 	}
 
-	if len(res) == 0 && tor == nil && len(importedByRel) == 0 && len(metaFiles) == 0 {
+	if len(res) == 0 && tor == nil && len(metaFiles) == 0 {
 		return nil, fmt.Errorf("no reusable metadata found at %s(.meta4/.torrent)", base)
 	}
 
 	return &ReusableMetadata{
 		HashResults:     res,
-		MetaByRel:       importedByRel,
 		MetaFiles:       metaFiles,
 		MetaPieceLength: metaPieceLength,
 		Torrent:         tor,
@@ -576,7 +563,7 @@ func loadReusableMetadata(path string) (*ReusableMetadata, error) {
 	}, nil
 }
 
-func filesFromReusableMetadata(path string, hashes map[int64]FileHashResult, metaFiles []FileInfo, tor *Torrent) ([]FileInfo, bool, error) {
+func filesFromReusableMetadata(path string, hashes map[int64][]FileHashResult, metaFiles []FileInfo, tor *Torrent) ([]FileInfo, bool, error) {
 	if tor != nil {
 		if len(tor.Info.Files) > 0 {
 			files := make([]FileInfo, 0, len(tor.Info.Files))
@@ -602,8 +589,10 @@ func filesFromReusableMetadata(path string, hashes map[int64]FileHashResult, met
 	if len(metaFiles) > 0 {
 		imported = append(imported, metaFiles...)
 	} else {
-		for _, result := range hashes {
-			imported = append(imported, FileInfo{RelPath: result.RelPath, Size: result.Size})
+		for _, results := range hashes {
+			for _, result := range results {
+				imported = append(imported, FileInfo{RelPath: result.RelPath, Size: result.Size})
+			}
 		}
 		sort.Slice(imported, func(i, j int) bool {
 			return imported[i].RelPath < imported[j].RelPath
@@ -649,82 +638,152 @@ func filesFromReusableMetadata(path string, hashes map[int64]FileHashResult, met
 
 // canReuseTorrentPieces reports whether the imported torrent's SHA-1 pieces
 // can be written as-is into the output. The torrent piece size must match.
-// Without --ignore-size, the file layout (order and sizes) must also match
-// the torrent's file list. With --ignore-size, mkmetalink trusts that the
-// content is unchanged even when the sizes have drifted.
-func canReuseTorrentPieces(files []FileInfo, tor *Torrent, torrentPieceSize int64, ignoreSize bool) bool {
+// The output file layout must also have the same ordered file lengths. Paths
+// are not compared so a renamed file can still reuse pieces when the content
+// order is unchanged.
+func canReuseTorrentPieces(files []FileInfo, tor *Torrent, torrentPieceSize int64) bool {
 	if tor == nil || tor.Info.PieceLength != torrentPieceSize {
 		return false
 	}
-	if ignoreSize {
-		if len(tor.Info.Files) == 0 {
-			return len(files) == 1
-		}
-		if len(files) != len(tor.Info.Files) {
+	if len(tor.Info.Files) == 0 {
+		return len(files) == 1 && tor.Info.Length == files[0].Size
+	}
+	if len(files) != len(tor.Info.Files) {
+		return false
+	}
+	for i, fi := range files {
+		if fi.Size != tor.Info.Files[i].Length {
 			return false
 		}
-		for i, fi := range files {
-			importedPath := filepath.Join(tor.Info.Files[i].Path...)
-			if filepath.Clean(fi.RelPath) != filepath.Clean(importedPath) {
-				return false
-			}
-		}
-		return true
 	}
-	if len(files) == 1 && len(tor.Info.Files) == 0 && tor.Info.Length == files[0].Size {
-		return true
-	}
-	if len(files) == len(tor.Info.Files) {
-		for i, fi := range files {
-			if fi.Size != tor.Info.Files[i].Length {
-				return false
-			}
-		}
-		return true
-	}
-	return false
+	return true
 }
 
-// resolveReuse finds imported hashes for a file. By default, the file size
-// selects the hashes; the relative path is only a fallback. A path match with
-// a different size is rejected when the file exists. With --ignore-size, the
-// size is not trusted, so the path is tried first.
+func cleanReusePath(p string) string {
+	if p == "" {
+		return ""
+	}
+	return filepath.Clean(p)
+}
+
+// planReuse selects imported records that can be reused for the target files
+// without reading them. Matching favors exact relative path and size, then
+// pairs an unmatched new path with an unmatched missing path when the size is
+// unique on both sides (an unambiguous rename). A path match with a different
+// size is treated as changed content and is hashed fresh.
 //
-// metaPieceLength is the Metalink's piece size (0 when unknown). SHA-256
-// piece hashes are dropped when it is unknown; reusing them would emit a
-// <pieces> whose size does not match the hashes.
-func resolveReuse(fi FileInfo, hashes map[int64]FileHashResult, byRel map[string]FileHashResult, pathExists, ignoreSize bool, metaPieceLength int64) (FileHashResult, bool) {
-	var reused FileHashResult
-	ok := false
-	if ignoreSize {
-		if byRel != nil {
-			reused, ok = byRel[fi.RelPath]
-		}
-		if !ok {
-			reused, ok = hashes[fi.Size]
-		}
-	} else {
-		reused, ok = hashes[fi.Size]
-		if !ok && byRel != nil {
-			reused, ok = byRel[fi.RelPath]
-			if ok && pathExists && reused.Size != fi.Size {
-				log.Printf("Warning: metadata for %s has size %s but the file is %s; rehashing", fi.RelPath, formatBytes(reused.Size), formatBytes(fi.Size))
-				ok = false
-			}
+// metaPieceLength is the Metalink's piece size (0 when unknown). SHA-256 piece
+// hashes are dropped when it is unknown; reusing them would emit a <pieces>
+// whose size does not match the hashes.
+func planReuse(files []FileInfo, imported *ReusableMetadata, pathExists bool) map[string]FileHashResult {
+	reused := make(map[string]FileHashResult)
+	if imported == nil {
+		return reused
+	}
+
+	type candidate struct {
+		rec  FileHashResult
+		used bool
+	}
+	var candidates []*candidate
+	for _, records := range imported.HashResults {
+		for _, rec := range records {
+			candidates = append(candidates, &candidate{rec: rec})
 		}
 	}
-	if ok && len(reused.SHA256PieceHashes) > 0 && metaPieceLength == 0 {
+	sort.Slice(candidates, func(i, j int) bool {
+		a, b := candidates[i].rec, candidates[j].rec
+		if a.RelPath != b.RelPath {
+			return a.RelPath < b.RelPath
+		}
+		if a.Size != b.Size {
+			return a.Size < b.Size
+		}
+		return a.FileSHA256 < b.FileSHA256
+	})
+
+	pathIndex := make(map[string][]*candidate)
+	metaPaths := make(map[string]bool)
+	for _, c := range candidates {
+		p := cleanReusePath(c.rec.RelPath)
+		if p == "" {
+			continue
+		}
+		metaPaths[p] = true
+		pathIndex[p] = append(pathIndex[p], c)
+	}
+	diskPaths := make(map[string]bool)
+	for _, fi := range files {
+		diskPaths[cleanReusePath(fi.RelPath)] = true
+	}
+
+	matchedFile := make(map[int]bool)
+	for i, fi := range files {
+		p := cleanReusePath(fi.RelPath)
+		for _, c := range pathIndex[p] {
+			if c.used || c.rec.Size != fi.Size {
+				continue
+			}
+			reused[fi.RelPath] = c.rec
+			c.used = true
+			matchedFile[i] = true
+			break
+		}
+		if !matchedFile[i] && pathExists && len(pathIndex[p]) > 0 {
+			log.Printf("Warning: metadata for %s has size %s but the file is %s; rehashing", fi.RelPath, formatBytes(pathIndex[p][0].rec.Size), formatBytes(fi.Size))
+		}
+	}
+
+	// Rename detection: only consider files whose path is absent from the
+	// metadata and records whose original path is absent from disk. Pair them
+	// only when the size identifies exactly one file and one record.
+	targetsBySize := make(map[int64][]int)
+	for i, fi := range files {
+		if matchedFile[i] {
+			continue
+		}
+		if metaPaths[cleanReusePath(fi.RelPath)] {
+			continue
+		}
+		targetsBySize[fi.Size] = append(targetsBySize[fi.Size], i)
+	}
+	candidatesBySize := make(map[int64][]*candidate)
+	for _, c := range candidates {
+		if c.used {
+			continue
+		}
+		p := cleanReusePath(c.rec.RelPath)
+		if p != "" && diskPaths[p] {
+			continue
+		}
+		candidatesBySize[c.rec.Size] = append(candidatesBySize[c.rec.Size], c)
+	}
+	for size, targets := range targetsBySize {
+		cs := candidatesBySize[size]
+		if len(targets) != 1 || len(cs) != 1 {
+			continue
+		}
+		i := targets[0]
+		reused[files[i].RelPath] = cs[0].rec
+		cs[0].used = true
+	}
+
+	for relPath, rec := range reused {
+		if len(rec.SHA256PieceHashes) == 0 || imported.MetaPieceLength > 0 {
+			continue
+		}
 		// The piece hashes can never be written: the Metalink's piece size is
 		// unknown or inconsistent. When the file exists it is re-read (and its
 		// pieces re-hashed); when the path is missing the file is dropped.
 		if pathExists {
-			log.Printf("Warning: SHA-256 piece hashes for %s were generated with a different piece size; rehashing pieces", fi.RelPath)
+			log.Printf("Warning: SHA-256 piece hashes for %s were generated with a different piece size; rehashing pieces", relPath)
 		} else {
-			log.Printf("Warning: SHA-256 piece hashes for %s were generated with a different piece size; cannot reuse the file", fi.RelPath)
+			log.Printf("Warning: SHA-256 piece hashes for %s were generated with a different piece size; cannot reuse the file", relPath)
 		}
-		reused.SHA256PieceHashes = nil
+		rec.SHA256PieceHashes = nil
+		reused[relPath] = rec
 	}
-	return reused, ok
+	return reused
 }
 
 // canSkipReuse reports whether a file can be written from the imported hashes
@@ -736,15 +795,13 @@ func canSkipReuse(fi FileInfo, reused FileHashResult, needSHA256, needSHA1, canR
 	return (!needSHA256 || hasSHA256) && (!needSHA1 || canReuseTorrent)
 }
 
-// importedHashCount returns the number of imported files. The size-keyed map
-// holds one record per size without a collision. A path-indexed record whose
-// size is absent from the size-keyed map is an additional import.
+// importedHashCount returns the number of imported files. Each size group holds
+// one record per distinct content candidate; a Metalink and torrent entry for
+// the same path is merged into one record.
 func importedHashCount(m *ReusableMetadata) int {
-	unique := len(m.HashResults)
-	for _, rec := range m.MetaByRel {
-		if _, ok := m.HashResults[rec.Size]; !ok {
-			unique++
-		}
+	unique := 0
+	for _, records := range m.HashResults {
+		unique += len(records)
 	}
 	return unique
 }
@@ -840,15 +897,13 @@ func main() {
 
 	// Copy the imported metadata into plain fields. Nil maps and slices are
 	// safe for the lookups and iteration used below.
-	var importedHashes map[int64]FileHashResult
-	var importedByRel map[string]FileHashResult
+	var importedHashes map[int64][]FileHashResult
 	var importedFiles []FileInfo
 	var importedTorrent *Torrent
 	var importedPieceLength int64
 	var metaFound, torFound bool
 	if imported != nil {
 		importedHashes = imported.HashResults
-		importedByRel = imported.MetaByRel
 		importedFiles = imported.MetaFiles
 		importedTorrent = imported.Torrent
 		importedPieceLength = imported.MetaPieceLength
@@ -934,7 +989,8 @@ func main() {
 		fmt.Printf("Total size: %s, Metalink piece size: %s, torrent piece size: %s, %d files\n", formatBytes(total), formatBytes(metaPieceSize), formatBytes(torrentPieceSize), len(files))
 	}
 
-	canReuseTorrent := canReuseTorrentPieces(files, importedTorrent, torrentPieceSize, CLI.IgnoreSize)
+	canReuseTorrent := canReuseTorrentPieces(files, importedTorrent, torrentPieceSize)
+	reusePlan := planReuse(files, imported, pathExists)
 
 	// Single-pass hashing: both torrent (SHA-1) and per-file (SHA-256)
 	mh := NewMultiHasher(metaPieceSize, torrentPieceSize)
@@ -954,7 +1010,7 @@ func main() {
 
 		mh.StartFile(fi.RelPath)
 
-		reused, ok := resolveReuse(fi, importedHashes, importedByRel, pathExists, CLI.IgnoreSize, importedPieceLength)
+		reused, ok := reusePlan[fi.RelPath]
 		if ok {
 			needSHA256 := (CLI.Modify == "" || metaFound)
 			needSHA1 := (CLI.Modify == "" || torFound)

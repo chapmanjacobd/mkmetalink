@@ -213,34 +213,22 @@ func TestLoadImportedHashes(t *testing.T) {
 	}
 	hashes := imp.HashResults
 
-	if len(hashes) != 1 {
-		t.Errorf("Expected 1 unique hash (excluding duplicates), got %d", len(hashes))
+	if len(hashes) != 2 {
+		t.Errorf("Expected hashes for 2 sizes, got %d", len(hashes))
+	}
+	if len(hashes[1234]) != 1 {
+		t.Fatalf("Expected 1 hash for size 1234, got %d", len(hashes[1234]))
+	}
+	if len(hashes[555]) != 2 {
+		t.Errorf("Expected 2 distinct same-size candidates for size 555, got %d", len(hashes[555]))
 	}
 
-	// The file list must retain every entry, including same-size collisions
-	// that were dropped from the size-keyed hash map.
+	// The file list must retain every entry.
 	if len(imp.MetaFiles) != 3 {
 		t.Errorf("Expected 3 files in metadata listing, got %d", len(imp.MetaFiles))
 	}
 
-	// Colliding same-size files must remain resolvable by relative path.
-	if len(imp.MetaByRel) != 3 {
-		t.Fatalf("Expected 3 path-indexed entries, got %d", len(imp.MetaByRel))
-	}
-	for _, key := range []string{"oldname.bin", "duplicate_size.bin", "another_duplicate.bin"} {
-		if _, ok := imp.MetaByRel[key]; !ok {
-			t.Errorf("Expected path-indexed entry %q", key)
-		}
-	}
-	if imp.MetaByRel["duplicate_size.bin"].FileSHA256 != "aaaa" ||
-		imp.MetaByRel["another_duplicate.bin"].FileSHA256 != "bbbb" {
-		t.Errorf("Path-indexed entries lost their distinct hashes: %+v", imp.MetaByRel)
-	}
-
-	res, ok := hashes[1234]
-	if !ok {
-		t.Errorf("Expected size 1234 to be present")
-	}
+	res := hashes[1234][0]
 	if res.FileSHA256 != "916f0027c57591d1e1388d40733544a631bf2a7d88598c099309605470d0473a" {
 		t.Errorf("Wrong hash imported")
 	}
@@ -248,9 +236,14 @@ func TestLoadImportedHashes(t *testing.T) {
 		t.Errorf("Piece hashes not imported correctly")
 	}
 
-	// Verify size 555 was ignored due to collision
-	if _, ok := hashes[555]; ok {
-		t.Errorf("Size 555 should have been ignored due to collision")
+	// Verify both distinct same-size entries survived instead of being dropped
+	// as a collision, with their package-relative paths preserved.
+	got555 := map[string]bool{}
+	for _, rec := range hashes[555] {
+		got555[rec.RelPath+"="+rec.FileSHA256] = true
+	}
+	if !got555["duplicate_size.bin=aaaa"] || !got555["another_duplicate.bin=bbbb"] {
+		t.Errorf("Size 555 candidates = %+v; want duplicate_size.bin=aaaa and another_duplicate.bin=bbbb", hashes[555])
 	}
 }
 
@@ -307,10 +300,11 @@ func TestLoadReusableMetadataTorrent(t *testing.T) {
 		t.Fatal("Expected torrent to be loaded")
 	}
 
-	res, ok := hashes[9999]
-	if !ok {
-		t.Errorf("Expected size 9999 to be imported from torrent")
+	resList := hashes[9999]
+	if len(resList) != 1 {
+		t.Fatalf("Expected 1 record for size 9999 from torrent, got %d", len(resList))
 	}
+	res := resList[0]
 	if len(res.SHA1PieceHashes) != 1 {
 		t.Errorf("Expected 1 piece hash, got %d", len(res.SHA1PieceHashes))
 	}
@@ -462,9 +456,9 @@ func TestFilesFromReusableMetadata(t *testing.T) {
 		t.Fatalf("unexpected multi-file metadata: %+v", files)
 	}
 
-	files, isDir, err = filesFromReusableMetadata("/tmp/new-folder/", map[int64]FileHashResult{
-		10: {RelPath: "old-folder/nested/one", Size: 10},
-		20: {RelPath: "old-folder/two", Size: 20},
+	files, isDir, err = filesFromReusableMetadata("/tmp/new-folder/", map[int64][]FileHashResult{
+		10: {{RelPath: "old-folder/nested/one", Size: 10}},
+		20: {{RelPath: "old-folder/two", Size: 20}},
 	}, nil, nil)
 	if err != nil {
 		t.Fatalf("filesFromReusableMetadata failed: %v", err)
@@ -480,8 +474,8 @@ func TestFilesFromReusableMetadata(t *testing.T) {
 		{RelPath: "old-folder/x2.bin", Size: 7},
 		{RelPath: "old-folder/u.bin", Size: 6},
 	}
-	files, isDir, err = filesFromReusableMetadata("/tmp/new-folder/", map[int64]FileHashResult{
-		6: {RelPath: "old-folder/u.bin", Size: 6},
+	files, isDir, err = filesFromReusableMetadata("/tmp/new-folder/", map[int64][]FileHashResult{
+		6: {{RelPath: "old-folder/u.bin", Size: 6}},
 	}, metaFiles, nil)
 	if err != nil {
 		t.Fatalf("filesFromReusableMetadata failed: %v", err)
@@ -496,9 +490,9 @@ func TestFilesFromReusableMetadata(t *testing.T) {
 		{RelPath: "renamed-pkg/sub/one.txt", Size: 10},
 		{RelPath: "renamed-pkg/two.txt", Size: 20},
 	}
-	files, isDir, err = filesFromReusableMetadata("/tmp/new-folder/", map[int64]FileHashResult{
-		10: {RelPath: "renamed-pkg/sub/one.txt", Size: 10},
-		20: {RelPath: "renamed-pkg/two.txt", Size: 20},
+	files, isDir, err = filesFromReusableMetadata("/tmp/new-folder/", map[int64][]FileHashResult{
+		10: {{RelPath: "renamed-pkg/sub/one.txt", Size: 10}},
+		20: {{RelPath: "renamed-pkg/two.txt", Size: 20}},
 	}, renamed, nil)
 	if err != nil {
 		t.Fatalf("filesFromReusableMetadata failed: %v", err)
@@ -514,8 +508,8 @@ func TestFilesFromReusableMetadataSingleFileDir(t *testing.T) {
 	metaFiles := []FileInfo{
 		{RelPath: "pkg/sub/only.txt", Size: 10},
 	}
-	files, isDir, err := filesFromReusableMetadata("/tmp/new-folder", map[int64]FileHashResult{
-		10: {RelPath: "pkg/sub/only.txt", Size: 10},
+	files, isDir, err := filesFromReusableMetadata("/tmp/new-folder", map[int64][]FileHashResult{
+		10: {{RelPath: "pkg/sub/only.txt", Size: 10}},
 	}, metaFiles, nil)
 	if err != nil {
 		t.Fatalf("filesFromReusableMetadata failed: %v", err)
@@ -563,11 +557,15 @@ func TestLoadReusableMetadataAllCollisions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadReusableMetadata failed: %v", err)
 	}
-	if len(imp.HashResults) != 0 {
-		t.Errorf("expected empty size-keyed map, got %d", len(imp.HashResults))
+	if len(imp.HashResults[555]) != 2 {
+		t.Errorf("expected 2 same-size candidates, got %d", len(imp.HashResults[555]))
 	}
-	if len(imp.MetaByRel) != 2 || imp.MetaByRel[filepath.FromSlash("a.bin")].FileSHA256 != "aaaa" || imp.MetaByRel[filepath.FromSlash("b.bin")].FileSHA256 != "bbbb" {
-		t.Errorf("colliding files not resolvable by path: %+v", imp.MetaByRel)
+	hashes := map[string]string{}
+	for _, rec := range imp.HashResults[555] {
+		hashes[rec.RelPath] = rec.FileSHA256
+	}
+	if hashes["a.bin"] != "aaaa" || hashes["b.bin"] != "bbbb" {
+		t.Errorf("colliding files not retained by path: %+v", imp.HashResults[555])
 	}
 }
 
@@ -755,44 +753,43 @@ func TestCanReuseTorrentPieces(t *testing.T) {
 	}}
 	files := []FileInfo{{RelPath: "a", Size: 4}, {RelPath: "b", Size: 6}}
 
-	if !canReuseTorrentPieces(files, tor, 1024, false) {
+	if !canReuseTorrentPieces(files, tor, 1024) {
 		t.Error("matching multi-file layout should allow torrent piece reuse")
 	}
-	if canReuseTorrentPieces(files, nil, 1024, true) {
+	if canReuseTorrentPieces(files, nil, 1024) {
 		t.Error("nil torrent should never allow reuse")
 	}
-	if canReuseTorrentPieces(files, tor, 2048, false) {
+	if canReuseTorrentPieces(files, tor, 2048) {
 		t.Error("torrent piece length must match the emitted piece length")
 	}
 	// A different file order must not count as a match.
 	reorder := []FileInfo{{RelPath: "b", Size: 6}, {RelPath: "a", Size: 4}}
-	if canReuseTorrentPieces(reorder, tor, 1024, false) {
+	if canReuseTorrentPieces(reorder, tor, 1024) {
 		t.Error("reordered files must not allow torrent piece reuse")
 	}
 
-	// --ignore-size trusts the override even when the sizes no longer match:
-	// files are never dropped, the whole piece blob is reused regardless.
+	// Size drift must block torrent piece reuse.
 	drifted := []FileInfo{{RelPath: "a", Size: 99}, {RelPath: "b", Size: 3}}
-	if !canReuseTorrentPieces(drifted, tor, 1024, true) {
-		t.Error("--ignore-size should allow torrent piece reuse despite size drift")
+	if canReuseTorrentPieces(drifted, tor, 1024) {
+		t.Error("a size drift must block torrent piece reuse")
 	}
-	if canReuseTorrentPieces(drifted, tor, 1024, false) {
-		t.Error("without --ignore-size a size drift must block torrent piece reuse")
+	if canReuseTorrentPieces([]FileInfo{{RelPath: "a", Size: 4}}, tor, 1024) {
+		t.Error("a file count change must block torrent piece reuse")
 	}
-	if canReuseTorrentPieces([]FileInfo{{RelPath: "a", Size: 99}}, tor, 1024, true) {
-		t.Error("--ignore-size must not reuse pieces when the file count changes")
-	}
-	renamedPath := []FileInfo{{RelPath: "a", Size: 99}, {RelPath: "c", Size: 3}}
-	if canReuseTorrentPieces(renamedPath, tor, 1024, true) {
-		t.Error("--ignore-size must not reuse pieces when a relative path changes")
+
+	// Renaming a file without changing the ordered lengths still allows piece
+	// reuse because pieces cover content order, not path names.
+	renamedPath := []FileInfo{{RelPath: "a", Size: 4}, {RelPath: "c", Size: 6}}
+	if !canReuseTorrentPieces(renamedPath, tor, 1024) {
+		t.Error("a rename with unchanged ordered lengths should allow piece reuse")
 	}
 
 	// Single-file torrent: the recorded length must match.
 	single := &Torrent{Info: TorrentInfo{PieceLength: 1024, Length: 100}}
-	if !canReuseTorrentPieces([]FileInfo{{RelPath: "x", Size: 100}}, single, 1024, false) {
+	if !canReuseTorrentPieces([]FileInfo{{RelPath: "x", Size: 100}}, single, 1024) {
 		t.Error("matching single-file length should allow torrent piece reuse")
 	}
-	if canReuseTorrentPieces([]FileInfo{{RelPath: "x", Size: 200}}, single, 1024, false) {
+	if canReuseTorrentPieces([]FileInfo{{RelPath: "x", Size: 200}}, single, 1024) {
 		t.Error("differing single-file length should block torrent piece reuse")
 	}
 
@@ -805,58 +802,202 @@ func TestCanReuseTorrentPieces(t *testing.T) {
 			{Length: 6, Path: []string{"b"}},
 		},
 	}}
-	if canReuseTorrentPieces([]FileInfo{{RelPath: "empty", Size: 0}}, multi, 1024, false) {
+	if canReuseTorrentPieces([]FileInfo{{RelPath: "empty", Size: 0}}, multi, 1024) {
 		t.Error("multi-file torrent must not match a single empty file")
 	}
 }
 
-func TestResolveReuse(t *testing.T) {
-	hashes := map[int64]FileHashResult{
-		10: {RelPath: "x.bin", Size: 10, FileSHA256: "aaa", SHA256PieceHashes: []string{"p1", "p2"}},
+func TestPlanReuse(t *testing.T) {
+	rec := func(path string, size int64, hash string) FileHashResult {
+		return FileHashResult{RelPath: path, Size: size, FileSHA256: hash}
 	}
-	byRel := map[string]FileHashResult{
-		"x.bin": {RelPath: "x.bin", Size: 10, FileSHA256: "bbb"},
-		"other": {RelPath: "other", Size: 99, FileSHA256: "ccc"},
-	}
-
-	// Size-keyed index is authoritative by default.
-	r, ok := resolveReuse(FileInfo{RelPath: "x.bin", Size: 10}, hashes, byRel, true, false, 1024)
-	if !ok || r.FileSHA256 != "aaa" {
-		t.Errorf("size-keyed lookup failed: %+v ok=%v", r, ok)
+	bySize := func(records ...FileHashResult) map[int64][]FileHashResult {
+		m := make(map[int64][]FileHashResult)
+		for _, r := range records {
+			m[r.Size] = append(m[r.Size], r)
+		}
+		return m
 	}
 
-	// Path-indexed fallback resolves same-size collisions absent from the
-	// size-keyed index.
-	r, ok = resolveReuse(FileInfo{RelPath: "other", Size: 99}, hashes, byRel, true, false, 1024)
-	if !ok || r.FileSHA256 != "ccc" {
-		t.Errorf("path fallback failed: %+v ok=%v", r, ok)
+	tests := []struct {
+		name        string
+		files       []FileInfo
+		imported    *ReusableMetadata
+		pathExists  bool
+		wantHashes  map[string]string
+		wantNoReuse []string
+	}{
+		{
+			name: "exact path and size",
+			files: []FileInfo{
+				{RelPath: "a.bin", Size: 10},
+				{RelPath: "b.bin", Size: 20},
+			},
+			imported: &ReusableMetadata{
+				HashResults: bySize(
+					rec("a.bin", 10, "aaa"),
+					rec("b.bin", 20, "bbb"),
+				),
+				MetaPieceLength: 1024,
+			},
+			pathExists: true,
+			wantHashes: map[string]string{"a.bin": "aaa", "b.bin": "bbb"},
+		},
+		{
+			name: "same-size collision resolved by path",
+			files: []FileInfo{
+				{RelPath: "a.bin", Size: 10},
+				{RelPath: "b.bin", Size: 10},
+			},
+			imported: &ReusableMetadata{
+				HashResults: bySize(
+					rec("a.bin", 10, "aaa"),
+					rec("b.bin", 10, "bbb"),
+				),
+				MetaPieceLength: 1024,
+			},
+			pathExists: true,
+			wantHashes: map[string]string{"a.bin": "aaa", "b.bin": "bbb"},
+		},
+		{
+			name: "path match with different size rehashes",
+			files: []FileInfo{
+				{RelPath: "a.bin", Size: 11},
+			},
+			imported: &ReusableMetadata{
+				HashResults:     bySize(rec("a.bin", 10, "aaa")),
+				MetaPieceLength: 1024,
+			},
+			pathExists:  true,
+			wantNoReuse: []string{"a.bin"},
+		},
+		{
+			name: "changed file is not reused for a new file of its old size",
+			files: []FileInfo{
+				{RelPath: "a.bin", Size: 20},
+				{RelPath: "new.bin", Size: 10},
+			},
+			imported: &ReusableMetadata{
+				HashResults:     bySize(rec("a.bin", 10, "aaa")),
+				MetaPieceLength: 1024,
+			},
+			pathExists:  true,
+			wantNoReuse: []string{"a.bin", "new.bin"},
+		},
+		{
+			name: "unique size rename",
+			files: []FileInfo{
+				{RelPath: "renamed.bin", Size: 10},
+			},
+			imported: &ReusableMetadata{
+				HashResults:     bySize(rec("old.bin", 10, "aaa")),
+				MetaPieceLength: 1024,
+			},
+			pathExists: true,
+			wantHashes: map[string]string{"renamed.bin": "aaa"},
+		},
+		{
+			name: "ambiguous size rename is not reused",
+			files: []FileInfo{
+				{RelPath: "renamed.bin", Size: 10},
+			},
+			imported: &ReusableMetadata{
+				HashResults: bySize(
+					rec("old1.bin", 10, "aaa"),
+					rec("old2.bin", 10, "bbb"),
+				),
+				MetaPieceLength: 1024,
+			},
+			pathExists:  true,
+			wantNoReuse: []string{"renamed.bin"},
+		},
+		{
+			name: "new file has no record",
+			files: []FileInfo{
+				{RelPath: "a.bin", Size: 10},
+				{RelPath: "new.bin", Size: 30},
+			},
+			imported: &ReusableMetadata{
+				HashResults:     bySize(rec("a.bin", 10, "aaa")),
+				MetaPieceLength: 1024,
+			},
+			pathExists:  true,
+			wantHashes:  map[string]string{"a.bin": "aaa"},
+			wantNoReuse: []string{"new.bin"},
+		},
+		{
+			name: "deleted file is omitted",
+			files: []FileInfo{
+				{RelPath: "a.bin", Size: 10},
+			},
+			imported: &ReusableMetadata{
+				HashResults: bySize(
+					rec("a.bin", 10, "aaa"),
+					rec("deleted.bin", 20, "bbb"),
+				),
+				MetaPieceLength: 1024,
+			},
+			pathExists: true,
+			wantHashes: map[string]string{"a.bin": "aaa"},
+		},
+		{
+			name: "metadata-only layout still reuses by path and size",
+			files: []FileInfo{
+				{RelPath: "a.bin", Size: 10},
+			},
+			imported: &ReusableMetadata{
+				HashResults:     bySize(rec("a.bin", 10, "aaa")),
+				MetaPieceLength: 1024,
+			},
+			pathExists: false,
+			wantHashes: map[string]string{"a.bin": "aaa"},
+		},
+		{
+			name: "unknown metalink piece length strips piece hashes",
+			files: []FileInfo{
+				{RelPath: "a.bin", Size: 10},
+			},
+			imported: &ReusableMetadata{
+				HashResults: bySize(FileHashResult{
+					RelPath:           "a.bin",
+					Size:              10,
+					FileSHA256:        "aaa",
+					SHA256PieceHashes: []string{"p1"},
+				}),
+				MetaPieceLength: 0,
+			},
+			pathExists: true,
+			wantHashes: map[string]string{"a.bin": "aaa"},
+		},
 	}
 
-	// A path match with a different size is rejected when the file exists.
-	if r, ok = resolveReuse(FileInfo{RelPath: "x.bin", Size: 11}, hashes, byRel, true, false, 1024); ok {
-		t.Errorf("path fallback with differing size and existing path should be rejected: %+v", r)
-	}
-
-	// --ignore-size prefers the relative-path index and ignores sizes.
-	r, ok = resolveReuse(FileInfo{RelPath: "x.bin", Size: 11}, hashes, byRel, true, true, 1024)
-	if !ok || r.FileSHA256 != "bbb" {
-		t.Errorf("--ignore-size path lookup failed: %+v ok=%v", r, ok)
-	}
-
-	// SHA-256 piece hashes are kept when the metalink piece length is known.
-	if r, ok = resolveReuse(FileInfo{RelPath: "x.bin", Size: 10}, hashes, nil, true, false, 1024); !ok || len(r.SHA256PieceHashes) != 2 {
-		t.Errorf("known piece length should keep piece hashes: %+v ok=%v", r, ok)
-	}
-
-	// ...and stripped when the metalink piece length is unknown, so the file
-	// gets rehashed instead of emitting <pieces> with mismatched hashes.
-	if r, ok = resolveReuse(FileInfo{RelPath: "x.bin", Size: 10}, hashes, nil, true, false, 0); !ok || len(r.SHA256PieceHashes) != 0 {
-		t.Errorf("unknown piece length should strip piece hashes: %+v ok=%v", r, ok)
-	}
-
-	// --ignore-size must not bypass that strip.
-	if r, ok = resolveReuse(FileInfo{RelPath: "x.bin", Size: 10}, hashes, nil, true, true, 0); !ok || len(r.SHA256PieceHashes) != 0 {
-		t.Errorf("--ignore-size must not bypass the piece-length guard: %+v ok=%v", r, ok)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := planReuse(tt.files, tt.imported, tt.pathExists)
+			if len(got) != len(tt.wantHashes) {
+				t.Errorf("planReuse returned %d reused files; want %d: %+v", len(got), len(tt.wantHashes), got)
+			}
+			for path, want := range tt.wantHashes {
+				r, ok := got[path]
+				if !ok {
+					t.Errorf("%s: expected reuse", path)
+					continue
+				}
+				if r.FileSHA256 != want {
+					t.Errorf("%s: FileSHA256 = %q; want %q", path, r.FileSHA256, want)
+				}
+			}
+			for _, path := range tt.wantNoReuse {
+				if r, ok := got[path]; ok {
+					t.Errorf("%s: unexpected reuse %+v", path, r)
+				}
+			}
+			if tt.name == "unknown metalink piece length strips piece hashes" {
+				if r := got["a.bin"]; len(r.SHA256PieceHashes) != 0 {
+					t.Errorf("piece hashes were not stripped: %+v", r)
+				}
+			}
+		})
 	}
 }
 
@@ -881,46 +1022,327 @@ func TestCanSkipReuse(t *testing.T) {
 
 func TestImportedHashCount(t *testing.T) {
 	imp := &ReusableMetadata{
-		HashResults: map[int64]FileHashResult{
-			10: {RelPath: "a.bin", Size: 10},
-			20: {RelPath: "b.bin", Size: 20},
-		},
-		MetaByRel: map[string]FileHashResult{
-			"a.bin": {RelPath: "a.bin", Size: 10},
-			"x.bin": {RelPath: "x.bin", Size: 7},
-			"y.bin": {RelPath: "y.bin", Size: 7},
+		HashResults: map[int64][]FileHashResult{
+			10: {{RelPath: "a.bin", Size: 10}},
+			20: {{RelPath: "b.bin", Size: 20}},
+			7:  {{RelPath: "x.bin", Size: 7}, {RelPath: "y.bin", Size: 7}},
 		},
 	}
 	if got := importedHashCount(imp); got != 4 {
 		t.Errorf("importedHashCount = %d; want 4 (a, b, x, y)", got)
 	}
 
-	// All files colliding by size: the size-keyed map is empty but the
-	// path-indexed entries are still distinct imports.
+	// Same-size files remain distinct imported candidates.
 	collide := &ReusableMetadata{
-		HashResults: map[int64]FileHashResult{},
-		MetaByRel: map[string]FileHashResult{
-			"a.bin": {RelPath: "a.bin", Size: 555},
-			"b.bin": {RelPath: "b.bin", Size: 555},
+		HashResults: map[int64][]FileHashResult{
+			555: {{RelPath: "a.bin", Size: 555}, {RelPath: "b.bin", Size: 555}},
 		},
 	}
 	if got := importedHashCount(collide); got != 2 {
-		t.Errorf("importedHashCount (all collisions) = %d; want 2", got)
+		t.Errorf("importedHashCount (same-size candidates) = %d; want 2", got)
 	}
 
-	// A metalink + torrent pair for the same file is one import even though the
-	// merged size-keyed record may carry the torrent's path while the
-	// path-indexed record carries the metalink's package-qualified path.
+	// A metalink + torrent pair for the same path is merged into one import.
 	merged := &ReusableMetadata{
-		HashResults: map[int64]FileHashResult{
-			10: {RelPath: "data.bin", Size: 10, FileSHA256: "m", SHA1PieceHashes: []string{"t"}},
-		},
-		MetaByRel: map[string]FileHashResult{
-			"data.bin": {RelPath: "pkg/data.bin", Size: 10, FileSHA256: "m"},
+		HashResults: map[int64][]FileHashResult{
+			10: {{RelPath: "data.bin", Size: 10, FileSHA256: "m", SHA1PieceHashes: []string{"t"}}},
 		},
 	}
 	if got := importedHashCount(merged); got != 1 {
 		t.Errorf("importedHashCount (merged metalink+torrent) = %d; want 1", got)
+	}
+}
+
+func writeTree(t *testing.T, root string, files map[string][]byte) {
+	t.Helper()
+	for rel, data := range files {
+		full := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func readGenerated(t *testing.T, dir, base string) ([]byte, []byte) {
+	t.Helper()
+	meta, err := os.ReadFile(filepath.Join(dir, base+".meta4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tor, err := os.ReadFile(filepath.Join(dir, base+".torrent"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return meta, tor
+}
+
+// --modify reuses unchanged and unambiguously renamed files. Changed files,
+// added files, and deleted files are reflected by rebuilding the layout.
+func TestModifyMultiFileScenarios(t *testing.T) {
+	data := func(seed byte, n int) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = seed + byte(i%251)
+		}
+		return b
+	}
+
+	tests := []struct {
+		name          string
+		oldFiles      map[string][]byte
+		newFiles      map[string][]byte
+		wantReuse     bool
+		wantFreshSame bool
+	}{
+		{
+			name: "unchanged",
+			oldFiles: map[string][]byte{
+				"a.bin": data(1, 100),
+				"b.bin": data(2, 200),
+			},
+			newFiles: map[string][]byte{
+				"a.bin": data(1, 100),
+				"b.bin": data(2, 200),
+			},
+			wantReuse:     true,
+			wantFreshSame: true,
+		},
+		{
+			name: "unchanged same-size files",
+			oldFiles: map[string][]byte{
+				"a.bin": data(1, 100),
+				"b.bin": data(2, 100),
+			},
+			newFiles: map[string][]byte{
+				"a.bin": data(1, 100),
+				"b.bin": data(2, 100),
+			},
+			wantReuse:     true,
+			wantFreshSame: true,
+		},
+		{
+			name: "truncated file corrected larger",
+			oldFiles: map[string][]byte{
+				"a.bin": data(1, 10),
+				"b.bin": data(2, 200),
+			},
+			newFiles: map[string][]byte{
+				"a.bin": data(1, 150),
+				"b.bin": data(2, 200),
+			},
+			wantFreshSame: true,
+		},
+		{
+			name: "replaced with updated version different size",
+			oldFiles: map[string][]byte{
+				"a.bin": data(1, 100),
+				"b.bin": data(2, 200),
+			},
+			newFiles: map[string][]byte{
+				"a.bin": data(9, 50),
+				"b.bin": data(2, 200),
+			},
+			wantFreshSame: true,
+		},
+		{
+			name: "replaced same size is undetectable and reuses metadata",
+			oldFiles: map[string][]byte{
+				"a.bin": data(1, 100),
+				"b.bin": data(2, 200),
+			},
+			newFiles: map[string][]byte{
+				"a.bin": data(9, 100),
+				"b.bin": data(2, 200),
+			},
+			wantReuse:     true,
+			wantFreshSame: false,
+		},
+		{
+			name: "renamed with unique size",
+			oldFiles: map[string][]byte{
+				"a.bin": data(1, 100),
+				"b.bin": data(2, 200),
+			},
+			newFiles: map[string][]byte{
+				"a_renamed.bin": data(1, 100),
+				"b.bin":         data(2, 200),
+			},
+			wantReuse:     true,
+			wantFreshSame: true,
+		},
+		{
+			name: "deleted",
+			oldFiles: map[string][]byte{
+				"a.bin": data(1, 100),
+				"b.bin": data(2, 200),
+			},
+			newFiles: map[string][]byte{
+				"a.bin": data(1, 100),
+			},
+			wantFreshSame: true,
+		},
+		{
+			name: "new file added",
+			oldFiles: map[string][]byte{
+				"a.bin": data(1, 100),
+				"b.bin": data(2, 200),
+			},
+			newFiles: map[string][]byte{
+				"a.bin": data(1, 100),
+				"b.bin": data(2, 200),
+				"c.bin": data(3, 300),
+			},
+			wantFreshSame: true,
+		},
+		{
+			name: "empty file became non-empty",
+			oldFiles: map[string][]byte{
+				"a.bin": data(1, 100),
+				"empty": {},
+			},
+			newFiles: map[string][]byte{
+				"a.bin": data(1, 100),
+				"empty": data(4, 40),
+			},
+			wantFreshSame: true,
+		},
+		{
+			name: "non-empty file became empty",
+			oldFiles: map[string][]byte{
+				"a.bin": data(1, 100),
+				"empty": data(4, 40),
+			},
+			newFiles: map[string][]byte{
+				"a.bin": data(1, 100),
+				"empty": {},
+			},
+			wantFreshSame: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parent := t.TempDir()
+			pkgDir := filepath.Join(parent, "pkg")
+			writeTree(t, pkgDir, tt.oldFiles)
+			if out, err := runMain(t, nil, pkgDir); err != nil {
+				t.Fatalf("generate old metadata: %v\n%s", err, out)
+			}
+
+			if err := os.RemoveAll(pkgDir); err != nil {
+				t.Fatal(err)
+			}
+			writeTree(t, pkgDir, tt.newFiles)
+
+			modOut := t.TempDir()
+			out, err := runMain(t, nil, "--modify", filepath.Join(parent, "pkg.meta4"), "-o", modOut, pkgDir)
+			if err != nil {
+				t.Fatalf("modify: %v\n%s", err, out)
+			}
+			if got := strings.Contains(string(out), "(reusing "); got != tt.wantReuse {
+				t.Errorf("reuse output presence = %v; want %v\n%s", got, tt.wantReuse, out)
+			}
+
+			freshOut := t.TempDir()
+			if out, err := runMain(t, nil, "-o", freshOut, pkgDir); err != nil {
+				t.Fatalf("fresh: %v\n%s", err, out)
+			}
+			modMeta, modTor := readGenerated(t, modOut, "pkg")
+			freshMeta, freshTor := readGenerated(t, freshOut, "pkg")
+			same := bytes.Equal(modMeta, freshMeta) && bytes.Equal(modTor, freshTor)
+			if same != tt.wantFreshSame {
+				t.Errorf("modify output equals fresh = %v; want %v\nmodify stdout:\n%s", same, tt.wantFreshSame, out)
+			}
+		})
+	}
+}
+
+func TestModifySingleFileScenarios(t *testing.T) {
+	oldData := []byte("old content for single file")
+	newData := []byte("new content that has a different length")
+
+	tests := []struct {
+		name          string
+		oldName       string
+		newName       string
+		oldData       []byte
+		newData       []byte
+		wantReuse     bool
+		wantFreshSame bool
+	}{
+		{
+			name: "unchanged", oldName: "a.bin", newName: "a.bin",
+			oldData: oldData, newData: oldData,
+			wantReuse: true, wantFreshSame: true,
+		},
+		{
+			name: "corrected larger", oldName: "a.bin", newName: "a.bin",
+			oldData: []byte("short"), newData: newData,
+			wantFreshSame: true,
+		},
+		{
+			name: "renamed same content", oldName: "a.bin", newName: "b.bin",
+			oldData: oldData, newData: oldData,
+			wantReuse: true, wantFreshSame: true,
+		},
+		{
+			name: "empty became non-empty", oldName: "a.bin", newName: "a.bin",
+			oldData: nil, newData: newData,
+			wantFreshSame: true,
+		},
+		{
+			name: "non-empty became empty", oldName: "a.bin", newName: "a.bin",
+			oldData: oldData, newData: nil,
+			wantFreshSame: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parent := t.TempDir()
+			oldPath := filepath.Join(parent, tt.oldName)
+			if err := os.WriteFile(oldPath, tt.oldData, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := runMain(t, nil, oldPath); err != nil {
+				t.Fatalf("generate old metadata: %v\n%s", err, out)
+			}
+			// Metadata files are named after the full target path stem.
+			oldMeta := oldPath + ".meta4"
+
+			newPath := filepath.Join(parent, tt.newName)
+			if tt.newName != tt.oldName {
+				if err := os.Rename(oldPath, newPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(newPath, tt.newData, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			modOut := t.TempDir()
+			out, err := runMain(t, nil, "--modify", oldMeta, "-o", modOut, newPath)
+			if err != nil {
+				t.Fatalf("modify: %v\n%s", err, out)
+			}
+			if got := strings.Contains(string(out), "(reusing "); got != tt.wantReuse {
+				t.Errorf("reuse output presence = %v; want %v\n%s", got, tt.wantReuse, out)
+			}
+
+			freshOut := t.TempDir()
+			if out, err := runMain(t, nil, "-o", freshOut, newPath); err != nil {
+				t.Fatalf("fresh: %v\n%s", err, out)
+			}
+			modMeta, modTor := readGenerated(t, modOut, tt.newName)
+			freshMeta, freshTor := readGenerated(t, freshOut, tt.newName)
+			same := bytes.Equal(modMeta, freshMeta) && bytes.Equal(modTor, freshTor)
+			if same != tt.wantFreshSame {
+				t.Errorf("modify output equals fresh = %v; want %v\n%s", same, tt.wantFreshSame, out)
+			}
+		})
 	}
 }
 
