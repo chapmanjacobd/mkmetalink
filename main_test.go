@@ -613,6 +613,13 @@ func TestCanReuseTorrentPieces(t *testing.T) {
 	if canReuseTorrentPieces(drifted, tor, 1024, false) {
 		t.Error("without --ignore-size a size drift must block torrent piece reuse")
 	}
+	if canReuseTorrentPieces([]FileInfo{{RelPath: "a", Size: 99}}, tor, 1024, true) {
+		t.Error("--ignore-size must not reuse pieces when the file count changes")
+	}
+	renamedPath := []FileInfo{{RelPath: "a", Size: 99}, {RelPath: "c", Size: 3}}
+	if canReuseTorrentPieces(renamedPath, tor, 1024, true) {
+		t.Error("--ignore-size must not reuse pieces when a relative path changes")
+	}
 
 	// Single-file torrent: the recorded length must match.
 	single := &Torrent{Info: TorrentInfo{PieceLength: 1024, Length: 100}}

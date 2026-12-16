@@ -656,6 +656,18 @@ func canReuseTorrentPieces(files []FileInfo, tor *Torrent, torrentPieceSize int6
 		return false
 	}
 	if ignoreSize {
+		if len(tor.Info.Files) == 0 {
+			return len(files) == 1
+		}
+		if len(files) != len(tor.Info.Files) {
+			return false
+		}
+		for i, fi := range files {
+			importedPath := filepath.Join(tor.Info.Files[i].Path...)
+			if filepath.Clean(fi.RelPath) != filepath.Clean(importedPath) {
+				return false
+			}
+		}
 		return true
 	}
 	if len(files) == 1 && len(tor.Info.Files) == 0 && tor.Info.Length == files[0].Size {
