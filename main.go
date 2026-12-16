@@ -518,12 +518,16 @@ func loadReusableMetadata(path string) (*ReusableMetadata, error) {
 	var tor *Torrent
 	torPath := base + ".torrent"
 	if torData, err := os.ReadFile(torPath); err == nil {
-		torFound = true
 		var t Torrent
 		if err := bencode.Unmarshal(bytes.NewReader(torData), &t); err == nil {
-			tor = &t
 			pieces := []byte(t.Info.Pieces)
-			if len(pieces)%20 == 0 {
+			if t.Info.PieceLength <= 0 {
+				log.Printf("Warning: ignoring %s: invalid torrent piece length %d", torPath, t.Info.PieceLength)
+			} else if len(pieces)%20 != 0 {
+				log.Printf("Warning: ignoring %s: invalid torrent pieces length %d", torPath, len(pieces))
+			} else {
+				torFound = true
+				tor = &t
 				numPieces := len(pieces) / 20
 				if len(t.Info.Files) > 0 {
 					var currentOffset int64

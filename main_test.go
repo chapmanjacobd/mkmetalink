@@ -282,6 +282,43 @@ func TestLoadReusableMetadataTorrent(t *testing.T) {
 	// Note: We don't extract SHA-1 pieces from torrents anymore
 }
 
+func TestLoadReusableMetadataInvalidTorrentPieceLength(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "torrent-invalid-*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	tor := Torrent{
+		Info: TorrentInfo{
+			Name:        "invalid",
+			PieceLength: 0,
+			Pieces:      string(make([]byte, 20)),
+			Files: []TorrentFileInfo{{
+				Length: 1,
+				Path:   []string{"file"},
+			}},
+		},
+	}
+
+	torPath := filepath.Join(tmpDir, "invalid.torrent")
+	f, err := os.Create(torPath)
+	if err != nil {
+		t.Fatalf("failed to create torrent file: %v", err)
+	}
+	if err := bencode.Marshal(f, tor); err != nil {
+		f.Close()
+		t.Fatalf("failed to marshal torrent: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("failed to close torrent file: %v", err)
+	}
+
+	if _, err := loadReusableMetadata(filepath.Join(tmpDir, "invalid")); err == nil {
+		t.Fatal("expected invalid torrent piece length to be rejected")
+	}
+}
+
 func TestFilesFromReusableMetadata(t *testing.T) {
 	files, isDir, err := filesFromReusableMetadata("/tmp/new-name", nil, nil, &Torrent{
 		Info: TorrentInfo{
