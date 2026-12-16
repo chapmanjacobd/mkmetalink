@@ -750,27 +750,41 @@ func TestImportedHashCount(t *testing.T) {
 	}
 }
 
-func TestCheckStdinArgs(t *testing.T) {
+func TestStdinArgErrors(t *testing.T) {
 	tests := []struct {
 		name    string
-		stdin   bool
-		size    int64
-		modify  string
-		wantErr bool
+		args    []string
+		wantErr string
 	}{
-		{"no stdin", false, 0, "", false},
-		{"no stdin with modify", false, 0, "x.meta4", false},
-		{"size without stdin", false, 10, "", true},
-		{"stdin with size", true, 10, "", false},
-		{"stdin without size", true, 0, "", true},
-		{"stdin with negative size", true, -1, "", true},
-		{"stdin with modify", true, 10, "x.meta4", true},
+		{"size without stdin", []string{"--size", "10", "file.bin"}, "--size requires --stdin"},
+		{"stdin without size", []string{"--stdin", "file.bin"}, "--stdin requires --size"},
+		{"stdin with zero size", []string{"--stdin", "--size=0", "file.bin"}, "--stdin requires --size"},
+		{"stdin with negative size", []string{"--stdin", "--size=-1", "file.bin"}, "--stdin requires --size"},
+		{"stdin with modify", []string{"--stdin", "--size", "10", "--modify", "x.meta4", "file.bin"}, "--stdin and --modify cannot be used together"},
+		{"stdin path with directory", []string{"--stdin", "--size", "10", filepath.Join("sub", "file.bin")}, "--stdin PATH is the file name only"},
+		{"stdin path dot", []string{"--stdin", "--size", "10", "."}, "--stdin PATH is the file name only"},
+		{"stdin path dotdot", []string{"--stdin", "--size", "10", ".."}, "--stdin PATH is the file name only"},
+		{"stdin path trailing separator", []string{"--stdin", "--size", "10", "dir" + string(os.PathSeparator)}, "--stdin PATH is the file name only"},
 	}
 	for _, tt := range tests {
-		err := checkStdinArgs(tt.stdin, tt.size, tt.modify)
-		if (err != nil) != tt.wantErr {
-			t.Errorf("%s: got error %v, want error %v", tt.name, err, tt.wantErr)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			args := append([]string{"-o", dir}, tt.args...)
+			out, err := runMain(t, nil, args...)
+			if err == nil {
+				t.Fatalf("want an error containing %q, got success\n%s", tt.wantErr, out)
+			}
+			if !strings.Contains(string(out), tt.wantErr) {
+				t.Errorf("error output %q does not contain %q", out, tt.wantErr)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 0 {
+				t.Errorf("want no output files, got %d", len(entries))
+			}
+		})
 	}
 }
 
@@ -838,18 +852,98 @@ func TestStdinMatchesFile(t *testing.T) {
 	}
 }
 
-// A wrong --size must stop the program with no output files.
-func TestStdinWrongSize(t *testing.T) {
+// --size is only a hint for the piece size. The output metadata must use the
+// measured input size, even when --size is wrong.
+func TestStdinSizeIsHint(t *testing.T) {
 	data := []byte("The quick brown fox jumps over the lazy dog.")
-	for _, size := range []int{len(data) - 1, len(data) + 1} {
-		dir := t.TempDir()
-		out, err := runMain(t, data, "--stdin", "--size", strconv.Itoa(size), "-o", dir, "x.bin")
-		if err == nil {
-			t.Errorf("size %d: want an error, got none\n%s", size, out)
-		}
-		entries, _ := os.ReadDir(dir)
-		if len(entries) != 0 {
-			t.Errorf("size %d: want no output files, got %d", size, len(entries))
-		}
+	name := "x.bin"
+
+	fileDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fileDir, name), data, 0o644); err != nil {
+		t.Fatal(err)
 	}
+	if out, err := runMain(t, nil, filepath.Join(fileDir, name)); err != nil {
+		t.Fatalf("file mode: %v\n%s", err, out)
+	}
+	wantMeta, err := os.ReadFile(filepath.Join(fileDir, name+".meta4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTor, err := os.ReadFile(filepath.Join(fileDir, name+".torrent"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, size := range []int{len(data) - 1, len(data) + 1} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			dir := t.TempDir()
+			out, err := runMain(t, data, "--stdin", "--size", strconv.Itoa(size), "-o", dir, name)
+			if err != nil {
+				t.Fatalf("size hint %d: want success, got error: %v\n%s", size, err, out)
+			}
+			if !strings.Contains(string(out), "Warning:") || !strings.Contains(string(out), "--size is") {
+				t.Errorf("size hint %d: want a warning about --size, got:\n%s", size, out)
+			}
+			gotMeta, err := os.ReadFile(filepath.Join(dir, name+".meta4"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(gotMeta, wantMeta) {
+				t.Errorf("size hint %d: .meta4 differs from file mode output", size)
+			}
+			gotTor, err := os.ReadFile(filepath.Join(dir, name+".torrent"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(gotTor, wantTor) {
+				t.Errorf("size hint %d: .torrent differs from file mode output", size)
+			}
+		})
+	}
+
+	t.Run("piece size hint", func(t *testing.T) {
+		const hint int64 = 10 * 1024 * 1024 * 1024 // calculatePieceSize -> 4MiB
+		const wantPieceLength int64 = 4 * 1024 * 1024
+		dir := t.TempDir()
+		out, err := runMain(t, data, "--stdin", "--size", strconv.FormatInt(hint, 10), "-o", dir, name)
+		if err != nil {
+			t.Fatalf("want success, got error: %v\n%s", err, out)
+		}
+
+		gotMeta, err := os.ReadFile(filepath.Join(dir, name+".meta4"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var meta Metalink
+		if err := xml.Unmarshal(gotMeta, &meta); err != nil {
+			t.Fatal(err)
+		}
+		if len(meta.Files) != 1 {
+			t.Fatalf("want 1 file in Metalink, got %d", len(meta.Files))
+		}
+		if meta.Files[0].Size != int64(len(data)) {
+			t.Errorf("Metalink size = %d; want measured size %d", meta.Files[0].Size, len(data))
+		}
+		if meta.Files[0].Pieces.Length != wantPieceLength {
+			t.Errorf("Metalink piece length = %d; want %d from --size hint", meta.Files[0].Pieces.Length, wantPieceLength)
+		}
+
+		gotTor, err := os.ReadFile(filepath.Join(dir, name+".torrent"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var tor Torrent
+		if err := bencode.Unmarshal(bytes.NewReader(gotTor), &tor); err != nil {
+			t.Fatal(err)
+		}
+		if tor.Info.Length != int64(len(data)) {
+			t.Errorf("torrent length = %d; want measured size %d", tor.Info.Length, len(data))
+		}
+		if tor.Info.PieceLength != wantPieceLength {
+			t.Errorf("torrent piece length = %d; want %d from --size hint", tor.Info.PieceLength, wantPieceLength)
+		}
+		if len(tor.Info.Pieces) != 20 {
+			t.Errorf("torrent has %d piece bytes; want one 20-byte SHA-1 piece", len(tor.Info.Pieces))
+		}
+	})
 }

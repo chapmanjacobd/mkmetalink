@@ -165,8 +165,8 @@ var CLI struct {
 	Modify     string   `help:"Reuse hashes from an existing Metalink or torrent. Files match by file size" type:"path" placeholder:"PATH" optional:""`
 	IgnoreSize bool     `help:"With --modify, reuse hashes even when the file size no longer matches the metadata" name:"ignore-size" optional:""`
 	Mirrors    []string `name:"mirrors" short:"m" help:"HTTPS mirrors (if directory: base URLs)"`
-	Stdin      bool     `help:"Read the content of one file from standard input. PATH is then the file name (it does not need to exist), and --size is necessary" optional:""`
-	Size       int64    `help:"With --stdin: the exact size of the input in bytes. It sets the piece size before the read starts" optional:""`
+	Stdin      bool     `help:"Read the content of one file from standard input. PATH is then the file name (it does not need to exist), and --size sets the piece size" optional:""`
+	Size       int64    `help:"With --stdin: expected input size in bytes. Used to choose the piece size before reading; metadata records the measured size" optional:""`
 
 	Path string `arg:"" name:"path" help:"File or directory to package"`
 }
@@ -724,8 +724,21 @@ func main() {
 	ctx := kong.Parse(&CLI)
 	_ = ctx
 
-	if err := checkStdinArgs(CLI.Stdin, CLI.Size, CLI.Modify); err != nil {
-		log.Fatal(err)
+	if !CLI.Stdin {
+		if CLI.Size != 0 {
+			log.Fatalf("--size requires --stdin (the size of files on disk is read from the file)")
+		}
+	} else {
+		if CLI.Modify != "" {
+			log.Fatalf("--stdin and --modify cannot be used together: --modify reuses hashes of files on disk")
+		}
+		if CLI.Size <= 0 {
+			log.Fatalf("--stdin requires --size greater than 0 to choose the piece size before reading")
+		}
+		if CLI.Path == "" || CLI.Path == "." || CLI.Path == ".." ||
+			filepath.Base(CLI.Path) != CLI.Path || strings.ContainsAny(CLI.Path, `/\`) {
+			log.Fatalf("--stdin PATH is the file name only, not a path: %q (use -o/--out-dir for the output directory)", CLI.Path)
+		}
 	}
 
 	// With --stdin, PATH is only the file name: it is not read and need not exist.
@@ -929,12 +942,17 @@ func main() {
 		}
 		f.Close()
 
-		// The piece size came from --size: other input sizes give wrong output.
+		// The piece size came from --size, which is only a hint for that. The
+		// measured byte count goes into the output metadata.
 		if CLI.Stdin && fileBytes != fi.Size {
-			log.Fatalf("read %d bytes from standard input, but --size is %d; no output written", fileBytes, fi.Size)
+			log.Printf("Warning: read %d bytes from standard input, but --size is %d; --size only chooses the piece size and metadata uses the measured size", fileBytes, fi.Size)
 		}
 
-		mh.EndFile()
+		fileResult := mh.EndFile()
+		if CLI.Stdin {
+			files[0].Size = fileResult.Size
+			total = fileResult.Size
+		}
 
 		// Calculate and display progress
 		elapsed := time.Since(startTime).Seconds()
@@ -1165,26 +1183,6 @@ func main() {
 	if len(generated) > 0 {
 		fmt.Printf("\nGenerated:\n%s\n", strings.Join(generated, "\n"))
 	}
-}
-
-// checkStdinArgs refuses flag sets that --stdin cannot use. --stdin needs a
-// positive --size, because the piece size depends on the total size and must be
-// known before the first byte is hashed. --modify reuses hashes of files on disk
-// and is not available with --stdin.
-func checkStdinArgs(stdin bool, size int64, modify string) error {
-	if !stdin {
-		if size != 0 {
-			return fmt.Errorf("--size is only for --stdin")
-		}
-		return nil
-	}
-	if size <= 0 {
-		return fmt.Errorf("--stdin needs --size with the exact input size in bytes (more than 0)")
-	}
-	if modify != "" {
-		return fmt.Errorf("--stdin and --modify cannot be used together")
-	}
-	return nil
 }
 
 func writeTorrentFile(path string, t Torrent) error {
