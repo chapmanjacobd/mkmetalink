@@ -109,6 +109,30 @@ is the package-relative path.
   </file>
 ```
 
+## Streaming from stdin
+
+`--stdin` hashes one file from standard input. The `PATH` argument is the file
+name to write in the metadata; it does not need to exist.
+
+```sh
+mkmetalink -m https://example.com/files/ -o out \
+  --stdin --size "$(stat -c %s file.pmtiles)" file.pmtiles < file.pmtiles
+```
+
+`--size` is the exact total size of the file contents. A mismatch fails without
+writing output. Use `--size-hint` instead to give an estimate that only chooses
+the piece size before reading starts; the metadata records the measured sizes
+and a mismatch only logs a warning.
+
+`--stdin-tar` reads an uncompressed tar stream and treats its regular file
+entries as a multi-file package. `PATH` is the package name. Tar headers supply
+each file name and size, so the streams never need to be read twice.
+
+```sh
+tar -C mydir -cf - . | mkmetalink -m https://example.com/live/ \
+  --stdin-tar --size-hint 1000000000 -o out mydir
+```
+
 ## Help
 
 ```sh
@@ -132,6 +156,14 @@ Flags:
       --ignore-size            With --modify, reuse hashes when the file size
                                no longer matches the metadata
   -m, --mirrors=MIRRORS,...    HTTPS mirrors (if directory: base URLs)
+      --stdin                  Read one file from standard input. PATH is the
+                               file name; use --size or --size-hint
+      --stdin-tar              Read an uncompressed tar stream from standard
+                               input. PATH is the package name
+      --size=INT               With --stdin or --stdin-tar: exact total size of
+                               the file contents in bytes
+      --size-hint=INT          With --stdin or --stdin-tar: estimated total size
+                               used only to choose the piece size
 ```
 
 ## See Also

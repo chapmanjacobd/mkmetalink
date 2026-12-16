@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -14,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -60,6 +62,18 @@ func calculatePieceSize(total int64) int64 {
 		current = P_MIN
 	}
 	return current
+}
+
+func tarRelPath(name string) (string, error) {
+	slashed := path.Clean(filepath.ToSlash(name))
+	rel := filepath.Clean(filepath.FromSlash(slashed))
+	if slashed == "." || slashed == ".." || strings.HasPrefix(slashed, "../") ||
+		strings.HasPrefix(slashed, "/") || filepath.IsAbs(rel) ||
+		filepath.VolumeName(rel) != "" || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("unsafe tar entry path %q", name)
+	}
+	return rel, nil
 }
 
 func formatBytes(b int64) string {
@@ -165,8 +179,10 @@ var CLI struct {
 	Modify     string   `help:"Reuse hashes from an existing Metalink or torrent. Files match by file size" type:"path" placeholder:"PATH" optional:""`
 	IgnoreSize bool     `help:"With --modify, reuse hashes even when the file size no longer matches the metadata" name:"ignore-size" optional:""`
 	Mirrors    []string `name:"mirrors" short:"m" help:"HTTPS mirrors (if directory: base URLs)"`
-	Stdin      bool     `help:"Read the content of one file from standard input. PATH is then the file name (it does not need to exist), and --size sets the piece size" optional:""`
-	Size       int64    `help:"With --stdin: expected input size in bytes. Used to choose the piece size before reading; metadata records the measured size" optional:""`
+	Stdin      bool     `help:"Read one file from standard input. PATH is then the file name (it does not need to exist); use --size or --size-hint for the piece size" optional:""`
+	StdinTar   bool     `name:"stdin-tar" help:"Read an uncompressed tar stream from standard input. PATH is then the package name (it does not need to exist); regular files are hashed as a multi-file package" optional:""`
+	Size       int64    `help:"With --stdin or --stdin-tar: exact total size of the file contents in bytes. A mismatch is an error" optional:""`
+	SizeHint   int64    `name:"size-hint" help:"With --stdin or --stdin-tar: estimated total size of the file contents in bytes, used only to choose the piece size before reading" optional:""`
 
 	Path string `arg:"" name:"path" help:"File or directory to package"`
 }
@@ -724,33 +740,63 @@ func main() {
 	ctx := kong.Parse(&CLI)
 	_ = ctx
 
-	if !CLI.Stdin {
+	stdinMode := CLI.Stdin || CLI.StdinTar
+	if CLI.Stdin && CLI.StdinTar {
+		log.Fatalf("--stdin and --stdin-tar cannot be used together")
+	}
+	if !stdinMode {
 		if CLI.Size != 0 {
-			log.Fatalf("--size requires --stdin (the size of files on disk is read from the file)")
+			log.Fatalf("--size requires --stdin or --stdin-tar (the size of files on disk is read from the file)")
+		}
+		if CLI.SizeHint != 0 {
+			log.Fatalf("--size-hint requires --stdin or --stdin-tar (the size of files on disk is read from the file)")
 		}
 	} else {
-		if CLI.Modify != "" {
-			log.Fatalf("--stdin and --modify cannot be used together: --modify reuses hashes of files on disk")
+		modeName := "--stdin"
+		if CLI.StdinTar {
+			modeName = "--stdin-tar"
 		}
-		if CLI.Size <= 0 {
-			log.Fatalf("--stdin requires --size greater than 0 to choose the piece size before reading")
+		if CLI.Modify != "" {
+			log.Fatalf("%s and --modify cannot be used together: --modify reuses hashes of files on disk", modeName)
+		}
+		if CLI.Size < 0 {
+			log.Fatalf("--size must be greater than 0: give the exact total size of the file contents in bytes")
+		}
+		if CLI.SizeHint < 0 {
+			log.Fatalf("--size-hint must be greater than 0: give an estimate of the total size of the file contents in bytes")
+		}
+		if CLI.Size != 0 && CLI.SizeHint != 0 {
+			log.Fatalf("--size and --size-hint cannot be used together: --size checks the exact size, --size-hint only chooses the piece size")
+		}
+		if CLI.Size == 0 && CLI.SizeHint == 0 {
+			log.Fatalf("%s requires --size (exact input size) or --size-hint (estimate used to choose the piece size)", modeName)
 		}
 		if CLI.Path == "" || CLI.Path == "." || CLI.Path == ".." ||
 			filepath.Base(CLI.Path) != CLI.Path || strings.ContainsAny(CLI.Path, `/\`) {
-			log.Fatalf("--stdin PATH is the file name only, not a path: %q (use -o/--out-dir for the output directory)", CLI.Path)
+			if CLI.Stdin {
+				log.Fatalf("--stdin PATH is the file name only, not a path: %q (use -o/--out-dir for the output directory)", CLI.Path)
+			}
+			log.Fatalf("--stdin-tar PATH is the package name only, not a path: %q (use -o/--out-dir for the output directory)", CLI.Path)
 		}
 	}
+	sizeEstimate := CLI.Size
+	exactSize := CLI.Size != 0
+	if CLI.SizeHint != 0 {
+		sizeEstimate = CLI.SizeHint
+		exactSize = false
+	}
 
-	// With --stdin, PATH is only the file name: it is not read and need not exist.
+	// With --stdin or --stdin-tar, PATH is only a name: it is not read and need
+	// not exist.
 	var info os.FileInfo
 	var err error
-	if !CLI.Stdin {
+	if !stdinMode {
 		info, err = os.Stat(CLI.Path)
 		if err != nil && (CLI.Modify == "" || !os.IsNotExist(err)) {
 			log.Fatalf("stat %s: %v", CLI.Path, err)
 		}
 	}
-	pathExists := CLI.Stdin || err == nil
+	pathExists := stdinMode || err == nil
 	if !pathExists {
 		log.Printf("Warning: path %s does not exist; using reusable metadata to generate output without reading it", CLI.Path)
 	}
@@ -798,8 +844,11 @@ func main() {
 	}
 
 	if CLI.Stdin {
-		files = []FileInfo{{RelPath: filepath.Base(CLI.Path), Size: CLI.Size}}
-		total = CLI.Size
+		files = []FileInfo{{RelPath: filepath.Base(CLI.Path), Size: sizeEstimate}}
+		total = sizeEstimate
+	} else if CLI.StdinTar {
+		isDir = true
+		// files and total are populated while reading the tar stream.
 	} else if !pathExists {
 		files, isDir, err = filesFromReusableMetadata(CLI.Path, importedHashes, importedFiles, importedTorrent)
 		if err != nil {
@@ -837,12 +886,16 @@ func main() {
 		total = info.Size()
 	}
 
-	if len(files) == 0 {
+	if !CLI.StdinTar && len(files) == 0 {
 		log.Fatalf("no files found under %s", CLI.Path)
 	}
 
-	metaPieceSize := calculatePieceSize(total)
-	torrentPieceSize := calculatePieceSize(total)
+	pieceBasis := total
+	if stdinMode {
+		pieceBasis = sizeEstimate
+	}
+	metaPieceSize := calculatePieceSize(pieceBasis)
+	torrentPieceSize := calculatePieceSize(pieceBasis)
 
 	if CLI.Modify != "" {
 		// Under --modify, the piece sizes come from the imported metadata.
@@ -860,7 +913,9 @@ func main() {
 		}
 	}
 
-	if metaPieceSize == torrentPieceSize {
+	if CLI.StdinTar {
+		fmt.Printf("Reading tar stream, piece size: %s\n", formatBytes(metaPieceSize))
+	} else if metaPieceSize == torrentPieceSize {
 		fmt.Printf("Total size: %s, piece size: %s, %d files\n", formatBytes(total), formatBytes(metaPieceSize), len(files))
 	} else {
 		fmt.Printf("Total size: %s, Metalink piece size: %s, torrent piece size: %s, %d files\n", formatBytes(total), formatBytes(metaPieceSize), formatBytes(torrentPieceSize), len(files))
@@ -942,10 +997,13 @@ func main() {
 		}
 		f.Close()
 
-		// The piece size came from --size, which is only a hint for that. The
+		// --size is exact; --size-hint only chooses the piece size and the
 		// measured byte count goes into the output metadata.
 		if CLI.Stdin && fileBytes != fi.Size {
-			log.Printf("Warning: read %d bytes from standard input, but --size is %d; --size only chooses the piece size and metadata uses the measured size", fileBytes, fi.Size)
+			if exactSize {
+				log.Fatalf("read %d bytes from standard input, but --size is %d; no output written", fileBytes, fi.Size)
+			}
+			log.Printf("Warning: read %d bytes from standard input, but --size-hint is %d; --size-hint only chooses the piece size and metadata uses the measured size", fileBytes, fi.Size)
 		}
 
 		fileResult := mh.EndFile()
@@ -959,6 +1017,72 @@ func main() {
 		rate := float64(totalBytesProcessed) / elapsed / (1024 * 1024)
 		progress := float64(totalBytesProcessed) / float64(total) * 100
 		fmt.Printf("  %.1f%% %.1f MiB/s   %s\n", progress, rate, fi.RelPath)
+	}
+
+	if CLI.StdinTar {
+		tr := tar.NewReader(os.Stdin)
+		seen := make(map[string]bool)
+		for {
+			hdr, err := tr.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				log.Fatalf("reading tar: %v", err)
+			}
+			if !hdr.FileInfo().Mode().IsRegular() {
+				continue
+			}
+			rel, err := tarRelPath(hdr.Name)
+			if err != nil {
+				log.Fatalf("%v; no output written", err)
+			}
+			if seen[rel] {
+				log.Fatalf("duplicate tar entry %q; no output written", hdr.Name)
+			}
+			seen[rel] = true
+
+			mh.StartFile(rel)
+			var fileBytes int64
+			for {
+				n, err := tr.Read(buf)
+				if n > 0 {
+					if err := mh.Write(buf[:n]); err != nil {
+						log.Fatalf("processing tar entry %s: %v", rel, err)
+					}
+					totalBytesProcessed += int64(n)
+					fileBytes += int64(n)
+				}
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					log.Fatalf("reading tar entry %s: %v", rel, err)
+				}
+			}
+			if fileBytes != hdr.Size {
+				log.Fatalf("tar entry %s: read %d bytes, but header size is %d; no output written", rel, fileBytes, hdr.Size)
+			}
+
+			fileResult := mh.EndFile()
+			files = append(files, FileInfo{RelPath: rel, Size: fileResult.Size})
+			total += fileResult.Size
+
+			elapsed := time.Since(startTime).Seconds()
+			rate := float64(totalBytesProcessed) / elapsed / (1024 * 1024)
+			fmt.Printf("  %.1f MiB/s   %s\n", rate, rel)
+		}
+
+		if len(files) == 0 {
+			log.Fatalf("no regular files found in tar stream")
+		}
+		if exactSize && total != sizeEstimate {
+			log.Fatalf("tar stream contains %d bytes of file content, but --size is %d; no output written", total, sizeEstimate)
+		}
+		if !exactSize && total != sizeEstimate {
+			log.Printf("Warning: tar stream contains %d bytes of file content, but --size-hint is %d; --size-hint only chooses the piece size and metadata uses the measured sizes", total, sizeEstimate)
+		}
+		fmt.Printf("Total size: %s, piece size: %s, %d files\n", formatBytes(total), formatBytes(metaPieceSize), len(files))
 	}
 
 	if len(dropped) > 0 {

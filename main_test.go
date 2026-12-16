@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
 	"encoding/hex"
 	"encoding/xml"
@@ -756,15 +757,21 @@ func TestStdinArgErrors(t *testing.T) {
 		args    []string
 		wantErr string
 	}{
-		{"size without stdin", []string{"--size", "10", "file.bin"}, "--size requires --stdin"},
+		{"stdin and stdin-tar together", []string{"--stdin", "--stdin-tar", "--size", "10", "file.bin"}, "--stdin and --stdin-tar cannot be used together"},
+		{"size without stdin", []string{"--size", "10", "file.bin"}, "--size requires --stdin or --stdin-tar"},
+		{"size-hint without stdin", []string{"--size-hint", "10", "file.bin"}, "--size-hint requires --stdin or --stdin-tar"},
 		{"stdin without size", []string{"--stdin", "file.bin"}, "--stdin requires --size"},
 		{"stdin with zero size", []string{"--stdin", "--size=0", "file.bin"}, "--stdin requires --size"},
-		{"stdin with negative size", []string{"--stdin", "--size=-1", "file.bin"}, "--stdin requires --size"},
+		{"stdin with negative size", []string{"--stdin", "--size=-1", "file.bin"}, "--size must be greater than 0"},
+		{"stdin with negative size-hint", []string{"--stdin", "--size-hint=-1", "file.bin"}, "--size-hint must be greater than 0"},
+		{"stdin with size and size-hint", []string{"--stdin", "--size", "10", "--size-hint", "10", "file.bin"}, "--size and --size-hint cannot be used together"},
 		{"stdin with modify", []string{"--stdin", "--size", "10", "--modify", "x.meta4", "file.bin"}, "--stdin and --modify cannot be used together"},
+		{"stdin-tar with modify", []string{"--stdin-tar", "--size", "10", "--modify", "x.meta4", "pkg"}, "--stdin-tar and --modify cannot be used together"},
 		{"stdin path with directory", []string{"--stdin", "--size", "10", filepath.Join("sub", "file.bin")}, "--stdin PATH is the file name only"},
 		{"stdin path dot", []string{"--stdin", "--size", "10", "."}, "--stdin PATH is the file name only"},
 		{"stdin path dotdot", []string{"--stdin", "--size", "10", ".."}, "--stdin PATH is the file name only"},
 		{"stdin path trailing separator", []string{"--stdin", "--size", "10", "dir" + string(os.PathSeparator)}, "--stdin PATH is the file name only"},
+		{"stdin-tar path with directory", []string{"--stdin-tar", "--size", "10", filepath.Join("sub", "pkg")}, "--stdin-tar PATH is the package name only"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -852,9 +859,9 @@ func TestStdinMatchesFile(t *testing.T) {
 	}
 }
 
-// --size is only a hint for the piece size. The output metadata must use the
-// measured input size, even when --size is wrong.
-func TestStdinSizeIsHint(t *testing.T) {
+// --size is exact, while --size-hint only chooses the piece size and the
+// output metadata uses the measured input size.
+func TestStdinSizeAndSizeHint(t *testing.T) {
 	data := []byte("The quick brown fox jumps over the lazy dog.")
 	name := "x.bin"
 
@@ -875,14 +882,34 @@ func TestStdinSizeIsHint(t *testing.T) {
 	}
 
 	for _, size := range []int{len(data) - 1, len(data) + 1} {
-		t.Run(strconv.Itoa(size), func(t *testing.T) {
+		t.Run("exact rejects "+strconv.Itoa(size), func(t *testing.T) {
 			dir := t.TempDir()
 			out, err := runMain(t, data, "--stdin", "--size", strconv.Itoa(size), "-o", dir, name)
+			if err == nil {
+				t.Fatalf("size %d: want an error, got success\n%s", size, out)
+			}
+			if !strings.Contains(string(out), "--size is") {
+				t.Errorf("size %d: error output does not mention --size:\n%s", size, out)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 0 {
+				t.Errorf("size %d: want no output files, got %d", size, len(entries))
+			}
+		})
+	}
+
+	for _, size := range []int{len(data) - 1, len(data) + 1} {
+		t.Run("hint accepts "+strconv.Itoa(size), func(t *testing.T) {
+			dir := t.TempDir()
+			out, err := runMain(t, data, "--stdin", "--size-hint", strconv.Itoa(size), "-o", dir, name)
 			if err != nil {
 				t.Fatalf("size hint %d: want success, got error: %v\n%s", size, err, out)
 			}
-			if !strings.Contains(string(out), "Warning:") || !strings.Contains(string(out), "--size is") {
-				t.Errorf("size hint %d: want a warning about --size, got:\n%s", size, out)
+			if !strings.Contains(string(out), "Warning:") || !strings.Contains(string(out), "--size-hint is") {
+				t.Errorf("size hint %d: want a warning about --size-hint, got:\n%s", size, out)
 			}
 			gotMeta, err := os.ReadFile(filepath.Join(dir, name+".meta4"))
 			if err != nil {
@@ -905,7 +932,7 @@ func TestStdinSizeIsHint(t *testing.T) {
 		const hint int64 = 10 * 1024 * 1024 * 1024 // calculatePieceSize -> 4MiB
 		const wantPieceLength int64 = 4 * 1024 * 1024
 		dir := t.TempDir()
-		out, err := runMain(t, data, "--stdin", "--size", strconv.FormatInt(hint, 10), "-o", dir, name)
+		out, err := runMain(t, data, "--stdin", "--size-hint", strconv.FormatInt(hint, 10), "-o", dir, name)
 		if err != nil {
 			t.Fatalf("want success, got error: %v\n%s", err, out)
 		}
@@ -925,7 +952,7 @@ func TestStdinSizeIsHint(t *testing.T) {
 			t.Errorf("Metalink size = %d; want measured size %d", meta.Files[0].Size, len(data))
 		}
 		if meta.Files[0].Pieces.Length != wantPieceLength {
-			t.Errorf("Metalink piece length = %d; want %d from --size hint", meta.Files[0].Pieces.Length, wantPieceLength)
+			t.Errorf("Metalink piece length = %d; want %d from --size-hint", meta.Files[0].Pieces.Length, wantPieceLength)
 		}
 
 		gotTor, err := os.ReadFile(filepath.Join(dir, name+".torrent"))
@@ -940,10 +967,238 @@ func TestStdinSizeIsHint(t *testing.T) {
 			t.Errorf("torrent length = %d; want measured size %d", tor.Info.Length, len(data))
 		}
 		if tor.Info.PieceLength != wantPieceLength {
-			t.Errorf("torrent piece length = %d; want %d from --size hint", tor.Info.PieceLength, wantPieceLength)
+			t.Errorf("torrent piece length = %d; want %d from --size-hint", tor.Info.PieceLength, wantPieceLength)
 		}
 		if len(tor.Info.Pieces) != 20 {
 			t.Errorf("torrent has %d piece bytes; want one 20-byte SHA-1 piece", len(tor.Info.Pieces))
 		}
 	})
+}
+
+type tarEntry struct {
+	name     string
+	body     []byte
+	typeflag byte
+	mode     int64
+	linkname string
+}
+
+func buildTar(t *testing.T, entries []tarEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, e := range entries {
+		typeflag := e.typeflag
+		if typeflag == 0 {
+			typeflag = tar.TypeReg
+		}
+		hdr := &tar.Header{
+			Name:     e.name,
+			Mode:     e.mode,
+			Size:     int64(len(e.body)),
+			Typeflag: typeflag,
+			Linkname: e.linkname,
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if len(e.body) > 0 {
+			if _, err := tw.Write(e.body); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestStdinTarMatchesDirectory(t *testing.T) {
+	const packageName = "pkg"
+	files := []struct {
+		rel  string
+		data []byte
+	}{
+		{"a.txt", []byte("alpha\n")},
+		{filepath.Join("sub", "b.bin"), bytes.Repeat([]byte{0, 1, 2, 255}, 70000)},
+	}
+	mirrors := []string{
+		"-m", "https://a.example.org/maps/",
+		"-m", "https://b.example.org/maps/",
+	}
+
+	parent := t.TempDir()
+	pkgDir := filepath.Join(parent, packageName)
+	for _, f := range files {
+		full := filepath.Join(pkgDir, f.rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, f.data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dirArgs := append(append([]string{}, mirrors...), pkgDir)
+	if out, err := runMain(t, nil, dirArgs...); err != nil {
+		t.Fatalf("directory mode: %v\n%s", err, out)
+	}
+	wantMeta, err := os.ReadFile(filepath.Join(parent, packageName+".meta4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTor, err := os.ReadFile(filepath.Join(parent, packageName+".torrent"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entries := []tarEntry{
+		{name: "./", typeflag: tar.TypeDir, mode: 0o755},
+		{name: "./a.txt", body: files[0].data, mode: 0o644},
+		{name: "link", typeflag: tar.TypeSymlink, mode: 0o777, linkname: "a.txt"},
+		{name: "./sub/b.bin", body: files[1].data, mode: 0o644},
+	}
+	tarData := buildTar(t, entries)
+	totalContent := len(files[0].data) + len(files[1].data)
+
+	outDir := t.TempDir()
+	tarArgs := append(append([]string{}, mirrors...),
+		"--stdin-tar", "--size", strconv.Itoa(totalContent), "-o", outDir, packageName)
+	out, err := runMain(t, tarData, tarArgs...)
+	if err != nil {
+		t.Fatalf("tar mode: %v\n%s", err, out)
+	}
+
+	gotMeta, err := os.ReadFile(filepath.Join(outDir, packageName+".meta4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotMeta, wantMeta) {
+		t.Errorf("--stdin-tar .meta4 differs from directory mode output")
+	}
+	gotTor, err := os.ReadFile(filepath.Join(outDir, packageName+".torrent"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotTor, wantTor) {
+		t.Errorf("--stdin-tar .torrent differs from directory mode output")
+	}
+}
+
+func TestStdinTarSizeAndHint(t *testing.T) {
+	body := []byte("hello tar\n")
+	tarData := buildTar(t, []tarEntry{{name: "a.txt", body: body, mode: 0o644}})
+	const packageName = "pkg"
+
+	exactDir := t.TempDir()
+	out, err := runMain(t, tarData, "--stdin-tar", "--size", strconv.Itoa(len(body)), "-o", exactDir, packageName)
+	if err != nil {
+		t.Fatalf("exact size: %v\n%s", err, out)
+	}
+	wantMeta, err := os.ReadFile(filepath.Join(exactDir, packageName+".meta4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTor, err := os.ReadFile(filepath.Join(exactDir, packageName+".torrent"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, size := range []int{len(body) - 1, len(body) + 1} {
+		t.Run("exact rejects "+strconv.Itoa(size), func(t *testing.T) {
+			dir := t.TempDir()
+			out, err := runMain(t, tarData, "--stdin-tar", "--size", strconv.Itoa(size), "-o", dir, packageName)
+			if err == nil {
+				t.Fatalf("size %d: want an error, got success\n%s", size, out)
+			}
+			if !strings.Contains(string(out), "--size is") {
+				t.Errorf("size %d: error output does not mention --size:\n%s", size, out)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 0 {
+				t.Errorf("size %d: want no output files, got %d", size, len(entries))
+			}
+		})
+	}
+
+	for _, size := range []int{len(body) - 1, len(body) + 1} {
+		t.Run("hint accepts "+strconv.Itoa(size), func(t *testing.T) {
+			dir := t.TempDir()
+			out, err := runMain(t, tarData, "--stdin-tar", "--size-hint", strconv.Itoa(size), "-o", dir, packageName)
+			if err != nil {
+				t.Fatalf("size hint %d: want success, got error: %v\n%s", size, err, out)
+			}
+			if !strings.Contains(string(out), "Warning:") || !strings.Contains(string(out), "--size-hint is") {
+				t.Errorf("size hint %d: want a warning about --size-hint, got:\n%s", size, out)
+			}
+			gotMeta, err := os.ReadFile(filepath.Join(dir, packageName+".meta4"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(gotMeta, wantMeta) {
+				t.Errorf("size hint %d: .meta4 differs from exact output", size)
+			}
+			gotTor, err := os.ReadFile(filepath.Join(dir, packageName+".torrent"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(gotTor, wantTor) {
+				t.Errorf("size hint %d: .torrent differs from exact output", size)
+			}
+		})
+	}
+}
+
+func TestStdinTarErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		tarData []byte
+		wantErr string
+	}{
+		{
+			"empty archive",
+			buildTar(t, nil),
+			"no regular files found in tar stream",
+		},
+		{
+			"path traversal",
+			buildTar(t, []tarEntry{{name: "../evil.txt", body: []byte("x"), mode: 0o644}}),
+			"unsafe tar entry path",
+		},
+		{
+			"absolute path",
+			buildTar(t, []tarEntry{{name: "/etc/passwd", body: []byte("x"), mode: 0o644}}),
+			"unsafe tar entry path",
+		},
+		{
+			"duplicate path",
+			buildTar(t, []tarEntry{
+				{name: "a.txt", body: []byte("one"), mode: 0o644},
+				{name: "./a.txt", body: []byte("two"), mode: 0o644},
+			}),
+			"duplicate tar entry",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			out, err := runMain(t, tt.tarData, "--stdin-tar", "--size-hint", "10", "-o", dir, "pkg")
+			if err == nil {
+				t.Fatalf("want an error containing %q, got success\n%s", tt.wantErr, out)
+			}
+			if !strings.Contains(string(out), tt.wantErr) {
+				t.Errorf("error output %q does not contain %q", out, tt.wantErr)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 0 {
+				t.Errorf("want no output files, got %d", len(entries))
+			}
+		})
+	}
 }
