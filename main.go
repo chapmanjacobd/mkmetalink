@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -993,7 +994,9 @@ func main() {
 			n, err := f.Read(buf)
 			if n > 0 {
 				if err := mh.Write(buf[:n]); err != nil {
-					f.Close()
+					if closeErr := f.Close(); closeErr != nil {
+						log.Fatalf("processing %s: %v (closing file: %v)", full, err, closeErr)
+					}
 					log.Fatalf("processing %s: %v", full, err)
 				}
 				totalBytesProcessed += int64(n)
@@ -1003,11 +1006,15 @@ func main() {
 				break
 			}
 			if err != nil {
-				f.Close()
+				if closeErr := f.Close(); closeErr != nil {
+					log.Fatalf("reading %s: %v (closing file: %v)", full, err, closeErr)
+				}
 				log.Fatalf("reading %s: %v", full, err)
 			}
 		}
-		f.Close()
+		if err := f.Close(); err != nil {
+			log.Fatalf("closing %s: %v", full, err)
+		}
 
 		// --size is exact; --size-hint only chooses the piece size and the
 		// measured byte count goes into the output metadata.
@@ -1326,11 +1333,10 @@ func writeTorrentFile(path string, t Torrent) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 	if err := bencode.Marshal(f, t); err != nil {
-		return err
+		return errors.Join(err, f.Close())
 	}
-	return nil
+	return f.Close()
 }
 
 func writeMetaFile(path string, m Metalink) error {

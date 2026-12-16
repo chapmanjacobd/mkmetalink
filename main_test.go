@@ -64,7 +64,9 @@ func TestMultiHasher(t *testing.T) {
 
 	// File 1: "abcd" (exactly 1 piece)
 	mh.StartFile("file1.txt")
-	mh.Write([]byte("abcd"))
+	if err := mh.Write([]byte("abcd")); err != nil {
+		t.Fatalf("writing file1: %v", err)
+	}
 	res1 := mh.EndFile()
 
 	if res1.Size != 4 {
@@ -76,8 +78,12 @@ func TestMultiHasher(t *testing.T) {
 
 	// File 2: "efghi" (1 full piece + 1 partial piece)
 	mh.StartFile("file2.txt")
-	mh.Write([]byte("efgh"))
-	mh.Write([]byte("i"))
+	if err := mh.Write([]byte("efgh")); err != nil {
+		t.Fatalf("writing file2: %v", err)
+	}
+	if err := mh.Write([]byte("i")); err != nil {
+		t.Fatalf("writing file2: %v", err)
+	}
 	res2 := mh.EndFile()
 
 	if res2.Size != 5 {
@@ -170,7 +176,11 @@ func TestLoadImportedHashes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp file: %v", err)
 	}
-	defer os.Remove(tmpFile.Name())
+	defer func() {
+		if err := os.Remove(tmpFile.Name()); err != nil {
+			t.Errorf("failed to remove temporary file: %v", err)
+		}
+	}()
 
 	content := `<?xml version="1.0" encoding="UTF-8"?>
 <metalink xmlns="urn:ietf:params:xml:ns:metalink">
@@ -193,7 +203,9 @@ func TestLoadImportedHashes(t *testing.T) {
 	if _, err := tmpFile.Write([]byte(content)); err != nil {
 		t.Fatalf("failed to write temp file: %v", err)
 	}
-	tmpFile.Close()
+	if err := tmpFile.Close(); err != nil {
+		t.Fatalf("failed to close temporary file: %v", err)
+	}
 
 	imp, err := loadReusableMetadata(tmpFile.Name())
 	if err != nil {
@@ -247,7 +259,11 @@ func TestLoadReusableMetadataTorrent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() {
+		if err := os.RemoveAll(tmpDir); err != nil {
+			t.Errorf("failed to remove temporary directory: %v", err)
+		}
+	}()
 
 	dummySHA1 := "12345678901234567890" // 20 bytes
 	tor := Torrent{
@@ -270,10 +286,14 @@ func TestLoadReusableMetadataTorrent(t *testing.T) {
 		t.Fatalf("failed to create torrent file: %v", err)
 	}
 	if err := bencode.Marshal(f, tor); err != nil {
-		f.Close()
+		if closeErr := f.Close(); closeErr != nil {
+			t.Fatalf("failed to marshal torrent: %v (closing file: %v)", err, closeErr)
+		}
 		t.Fatalf("failed to marshal torrent: %v", err)
 	}
-	f.Close()
+	if err := f.Close(); err != nil {
+		t.Fatalf("failed to close torrent file: %v", err)
+	}
 
 	// Load using the base name (no extension)
 	imp, err := loadReusableMetadata(filepath.Join(tmpDir, "test"))
@@ -305,7 +325,11 @@ func TestLoadReusableMetadataInvalidTorrentPieceLength(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() {
+		if err := os.RemoveAll(tmpDir); err != nil {
+			t.Errorf("failed to remove temporary directory: %v", err)
+		}
+	}()
 
 	tor := Torrent{
 		Info: TorrentInfo{
@@ -325,7 +349,9 @@ func TestLoadReusableMetadataInvalidTorrentPieceLength(t *testing.T) {
 		t.Fatalf("failed to create torrent file: %v", err)
 	}
 	if err := bencode.Marshal(f, tor); err != nil {
-		f.Close()
+		if closeErr := f.Close(); closeErr != nil {
+			t.Fatalf("failed to marshal torrent: %v (closing file: %v)", err, closeErr)
+		}
 		t.Fatalf("failed to marshal torrent: %v", err)
 	}
 	if err := f.Close(); err != nil {
@@ -342,7 +368,11 @@ func TestLoadReusableMetadataMalformedCompanion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() {
+		if err := os.RemoveAll(tmpDir); err != nil {
+			t.Errorf("failed to remove temporary directory: %v", err)
+		}
+	}()
 
 	base := filepath.Join(tmpDir, "package")
 	if err := os.WriteFile(base+".meta4", []byte("<broken"), 0o644); err != nil {
@@ -362,7 +392,9 @@ func TestLoadReusableMetadataMalformedCompanion(t *testing.T) {
 		t.Fatalf("failed to create torrent file: %v", err)
 	}
 	if err := bencode.Marshal(f, tor); err != nil {
-		f.Close()
+		if closeErr := f.Close(); closeErr != nil {
+			t.Fatalf("failed to marshal torrent: %v (closing file: %v)", err, closeErr)
+		}
 		t.Fatalf("failed to marshal torrent: %v", err)
 	}
 	if err := f.Close(); err != nil {
@@ -503,7 +535,11 @@ func TestLoadReusableMetadataAllCollisions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp file: %v", err)
 	}
-	defer os.Remove(tmpFile.Name())
+	defer func() {
+		if err := os.Remove(tmpFile.Name()); err != nil {
+			t.Errorf("failed to remove temporary file: %v", err)
+		}
+	}()
 
 	content := `<?xml version="1.0" encoding="UTF-8"?>
 <metalink xmlns="urn:ietf:params:xml:ns:metalink">
@@ -519,7 +555,9 @@ func TestLoadReusableMetadataAllCollisions(t *testing.T) {
 	if _, err := tmpFile.Write([]byte(content)); err != nil {
 		t.Fatalf("failed to write temp file: %v", err)
 	}
-	tmpFile.Close()
+	if err := tmpFile.Close(); err != nil {
+		t.Fatalf("failed to close temporary file: %v", err)
+	}
 
 	imp, err := loadReusableMetadata(tmpFile.Name())
 	if err != nil {
@@ -538,7 +576,11 @@ func TestLoadReusableMetadataPieceLength(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp file: %v", err)
 	}
-	defer os.Remove(tmpFile.Name())
+	defer func() {
+		if err := os.Remove(tmpFile.Name()); err != nil {
+			t.Errorf("failed to remove temporary file: %v", err)
+		}
+	}()
 
 	content := `<?xml version="1.0" encoding="UTF-8"?>
 <metalink xmlns="urn:ietf:params:xml:ns:metalink">
@@ -552,7 +594,9 @@ func TestLoadReusableMetadataPieceLength(t *testing.T) {
 	if _, err := tmpFile.Write([]byte(content)); err != nil {
 		t.Fatalf("failed to write temp file: %v", err)
 	}
-	tmpFile.Close()
+	if err := tmpFile.Close(); err != nil {
+		t.Fatalf("failed to close temporary file: %v", err)
+	}
 
 	imp, err := loadReusableMetadata(tmpFile.Name())
 	if err != nil {
@@ -603,7 +647,11 @@ func TestFullWorkflow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() {
+		if err := os.RemoveAll(tmpDir); err != nil {
+			t.Errorf("failed to remove temporary directory: %v", err)
+		}
+	}()
 
 	filePath := filepath.Join(tmpDir, "testfile.dat")
 	data := []byte("The quick brown fox jumps over the lazy dog.")
@@ -618,7 +666,9 @@ func TestFullWorkflow(t *testing.T) {
 
 	mh := NewMultiHasher(pieceSize, pieceSize)
 	mh.StartFile("testfile.dat")
-	mh.Write(data)
+	if err := mh.Write(data); err != nil {
+		t.Fatalf("writing test file: %v", err)
+	}
 	mh.EndFile()
 	mh.Finalize()
 
@@ -680,7 +730,9 @@ func TestMultiHasherDistinctPieceSizes(t *testing.T) {
 	// imported metadata that disagree on their piece length.
 	mh := NewMultiHasher(4, 5)
 	mh.StartFile("f.bin")
-	mh.Write([]byte("abcdefghij"))
+	if err := mh.Write([]byte("abcdefghij")); err != nil {
+		t.Fatalf("writing test file: %v", err)
+	}
 	mh.EndFile()
 	mh.Finalize()
 
