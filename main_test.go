@@ -379,6 +379,21 @@ func TestFilesFromReusableMetadata(t *testing.T) {
 		t.Fatalf("unexpected single-file metadata: %+v", files)
 	}
 
+	files, isDir, err = filesFromReusableMetadata("/tmp/empty-name", nil, nil, &Torrent{
+		Info: TorrentInfo{
+			Name: "empty",
+		},
+	})
+	if err != nil {
+		t.Fatalf("filesFromReusableMetadata failed for empty file: %v", err)
+	}
+	if isDir {
+		t.Fatal("empty single-file metadata was identified as a directory")
+	}
+	if len(files) != 1 || files[0].RelPath != "empty-name" || files[0].Size != 0 {
+		t.Fatalf("unexpected empty single-file metadata: %+v", files)
+	}
+
 	files, isDir, err = filesFromReusableMetadata("/tmp/new-folder/", nil, nil, &Torrent{
 		Info: TorrentInfo{
 			Files: []TorrentFileInfo{

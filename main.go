@@ -550,7 +550,7 @@ func loadReusableMetadata(path string) (*ReusableMetadata, error) {
 						addResult(f.Length, r)
 						currentOffset += f.Length
 					}
-				} else if t.Info.Length > 0 {
+				} else if t.Info.Name != "" && t.Info.Length >= 0 {
 					var phs []string
 					for p := 0; p < numPieces; p++ {
 						phs = append(phs, hex.EncodeToString(pieces[p*20:(p+1)*20]))
@@ -595,7 +595,7 @@ func filesFromReusableMetadata(path string, hashes map[int64]FileHashResult, met
 			}
 			return files, true, nil
 		}
-		if tor.Info.Length > 0 {
+		if tor.Info.Length > 0 || (tor.Info.Name != "" && tor.Info.Length >= 0) {
 			return []FileInfo{{
 				RelPath: filepath.Base(path),
 				Size:    tor.Info.Length,
