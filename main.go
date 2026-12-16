@@ -95,6 +95,13 @@ func formatBytes(b int64) string {
 	return fmt.Sprintf("%.1f %s", size/math.Pow(base, i), units[int(i)])
 }
 
+func progressPercent(processed, total int64) float64 {
+	if total <= 0 {
+		return 100
+	}
+	return float64(processed) / float64(total) * 100
+}
+
 // ---------- Metalink (RFC5854) XML structs ----------
 
 type Metalink struct {
@@ -972,7 +979,7 @@ func main() {
 				if canReuseTorrent {
 					status = "all hashes"
 				}
-				fmt.Printf("  %.1f%%   (reusing %s for %s)\n", float64(totalBytesProcessed)/float64(total)*100, status, fi.RelPath)
+				fmt.Printf("  %.1f%%   (reusing %s for %s)\n", progressPercent(totalBytesProcessed, total), status, fi.RelPath)
 				mh.SkipFile(fi.RelPath, fi.Size, reused.FileSHA256, reused.SHA256PieceHashes, reused.SHA1PieceHashes)
 				totalBytesProcessed += fi.Size
 				continue
@@ -1035,7 +1042,7 @@ func main() {
 		// Calculate and display progress
 		elapsed := time.Since(startTime).Seconds()
 		rate := float64(totalBytesProcessed) / elapsed / (1024 * 1024)
-		progress := float64(totalBytesProcessed) / float64(total) * 100
+		progress := progressPercent(totalBytesProcessed, total)
 		fmt.Printf("  %.1f%% %.1f MiB/s   %s\n", progress, rate, fi.RelPath)
 	}
 

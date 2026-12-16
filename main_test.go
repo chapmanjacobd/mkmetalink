@@ -40,6 +40,24 @@ func TestCalculatePieceSize(t *testing.T) {
 	}
 }
 
+func TestProgressPercent(t *testing.T) {
+	tests := []struct {
+		processed int64
+		total     int64
+		expected  float64
+	}{
+		{processed: 0, total: 0, expected: 100},
+		{processed: 50, total: 100, expected: 50},
+		{processed: 100, total: 100, expected: 100},
+	}
+
+	for _, tt := range tests {
+		if got := progressPercent(tt.processed, tt.total); got != tt.expected {
+			t.Errorf("progressPercent(%d, %d) = %v; want %v", tt.processed, tt.total, got, tt.expected)
+		}
+	}
+}
+
 func TestMultiHasher(t *testing.T) {
 	pieceSize := int64(4) // very small for testing
 	mh := NewMultiHasher(pieceSize, pieceSize)
